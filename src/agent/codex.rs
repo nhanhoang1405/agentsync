@@ -1,7 +1,6 @@
 //! Codex filesystem conventions and resource transformations.
 
 use std::{
-    collections::BTreeSet,
     env, fs,
     fs::{FileTimes, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -108,7 +107,10 @@ impl CodexAdapter {
             return Ok(Vec::new());
         }
         let mut roots = Vec::new();
-        for entry in WalkDir::new(&sessions).follow_links(false) {
+        for entry in WalkDir::new(&sessions)
+            .follow_links(false)
+            .follow_root_links(false)
+        {
             let entry = entry.with_context(|| format!("could not walk {}", sessions.display()))?;
             if entry.file_type().is_file()
                 && !entry.path_is_symlink()
@@ -126,7 +128,7 @@ impl CodexAdapter {
 
     fn discover_skills(&self, context: &SyncContext, discovery: &mut Discovery) -> Result<()> {
         match context.scope {
-            Scope::Global => self.collect_tree(
+            Scope::Global => collect_tree(
                 &self.home.join("skills"),
                 Path::new("skills"),
                 ResourceKind::Skills,
@@ -136,8 +138,10 @@ impl CodexAdapter {
             ),
             Scope::Project => {
                 for relative in [".agents/skills", ".codex/skills"] {
-                    self.collect_tree(
-                        &context.project_root.join(relative),
+                    let directory = context.project_root.join(relative);
+                    reject_symlink_ancestors(&context.project_root, &directory)?;
+                    collect_tree(
+                        &directory,
                         Path::new(relative),
                         ResourceKind::Skills,
                         discovery,
@@ -153,8 +157,11 @@ impl CodexAdapter {
     fn discover_histories(&self, context: &SyncContext, discovery: &mut Discovery) -> Result<()> {
         if context.scope == Scope::Global {
             let history = self.home.join("history.jsonl");
-            if history.is_file() {
-                self.collect_file(
+            if history
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                collect_file(
                     &history,
                     "history.jsonl".to_owned(),
                     ResourceKind::Histories,
@@ -164,7 +171,7 @@ impl CodexAdapter {
         }
 
         let sessions = self.home.join("sessions");
-        self.collect_tree(
+        collect_tree(
             &sessions,
             Path::new("sessions"),
             ResourceKind::Histories,
@@ -194,7 +201,7 @@ impl CodexAdapter {
         if context.scope == Scope::Global {
             let path = self.home.join("AGENTS.md");
             if path.is_file() {
-                self.collect_file(
+                collect_file(
                     &path,
                     "AGENTS.md".to_owned(),
                     ResourceKind::Instructions,
@@ -204,7 +211,7 @@ impl CodexAdapter {
             return Ok(());
         }
 
-        self.collect_tree(
+        collect_tree(
             &context.project_root,
             Path::new(""),
             ResourceKind::Instructions,
@@ -214,80 +221,14 @@ impl CodexAdapter {
         )
     }
 
-    fn collect_tree<DirectoryFilter, FileFilter>(
-        &self,
-        base: &Path,
-        prefix: &Path,
-        kind: ResourceKind,
-        discovery: &mut Discovery,
-        directory_filter: DirectoryFilter,
-        file_filter: FileFilter,
-    ) -> Result<()>
-    where
-        DirectoryFilter: Fn(&DirEntry) -> bool,
-        FileFilter: Fn(&Path) -> bool,
-    {
-        if !base.is_dir() {
-            return Ok(());
-        }
-
-        for entry in WalkDir::new(base)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| !entry.file_type().is_dir() || directory_filter(entry))
-        {
-            let entry = entry.with_context(|| format!("could not walk {}", base.display()))?;
-            if !entry.file_type().is_file() || entry.path_is_symlink() || !file_filter(entry.path())
-            {
-                continue;
-            }
-            let relative = entry
-                .path()
-                .strip_prefix(base)
-                .context("discovered file escaped its resource root")?;
-            let path = slash_path(&prefix.join(relative))?;
-            self.collect_file(entry.path(), path, kind, discovery)?;
-        }
-        Ok(())
-    }
-
-    fn collect_file(
-        &self,
-        source: &Path,
-        path: String,
-        kind: ResourceKind,
-        discovery: &mut Discovery,
-    ) -> Result<()> {
-        let metadata = source
-            .metadata()
-            .with_context(|| format!("could not inspect {}", source.display()))?;
-        if metadata.len() > MAX_RESOURCE_BYTES {
-            discovery.warnings.push(format!(
-                "Skipped {} because it is larger than 64 MiB.",
-                source.display()
-            ));
-            return Ok(());
-        }
-        let content = fs::read(source)
-            .with_context(|| format!("could not read resource {}", source.display()))?;
-        let modified_at = metadata.modified().with_context(|| {
-            format!("could not read modification time for {}", source.display())
-        })?;
-        discovery.resources.push(LocalResource {
-            kind,
-            path,
-            content,
-            source: source.to_path_buf(),
-            modified_at,
-        });
-        Ok(())
-    }
-
     fn validate_kind_path(&self, context: &SyncContext, resource: &RemoteResource) -> Result<()> {
         validate_relative_path(&resource.path)?;
         let valid = match (context.scope, resource.kind) {
             (_, ResourceKind::Tools) => resource.path == TOOL_FRAGMENT_PATH,
-            (Scope::Global, ResourceKind::Skills) => resource.path.starts_with("skills/"),
+            (Scope::Global, ResourceKind::Skills) => {
+                resource.path.starts_with("skills/")
+                    && !resource.path.starts_with("skills/.system/")
+            }
             (Scope::Project, ResourceKind::Skills) => {
                 resource.path.starts_with(".agents/skills/")
                     || resource.path.starts_with(".codex/skills/")
@@ -335,7 +276,7 @@ impl CodexAdapter {
         if updated == original {
             return Ok(WriteOutcome::Unchanged);
         }
-        atomic_write(destination, updated.as_bytes())?;
+        atomic_write(destination, updated.as_bytes(), None)?;
         Ok(if original.is_empty() {
             WriteOutcome::Created
         } else {
@@ -360,26 +301,7 @@ impl AgentAdapter for CodexAdapter {
             candidates.push(current);
         }
 
-        let user_home = BaseDirs::new().map(|directories| directories.home_dir().to_path_buf());
-        let mut roots = BTreeSet::new();
-        for candidate in candidates {
-            let Ok(candidate) = fs::canonicalize(candidate) else {
-                continue;
-            };
-            if !candidate.is_dir() {
-                continue;
-            }
-            let root = candidate
-                .ancestors()
-                .find(|path| path.join(".git").exists())
-                .unwrap_or(&candidate)
-                .to_path_buf();
-            if root.parent().is_none() || user_home.as_ref().is_some_and(|home| home == &root) {
-                continue;
-            }
-            roots.insert(root);
-        }
-        Ok(roots.into_iter().collect())
+        Ok(super::project_roots(candidates))
     }
 
     fn desired_modified_at(&self, resource: &RemoteResource) -> Option<SystemTime> {
@@ -441,35 +363,107 @@ impl AgentAdapter for CodexAdapter {
             return self.merge_tool_fragment(&destination, &resource.content);
         }
 
-        let desired_modified_at = self.desired_modified_at(resource);
-        let metadata_needs_update = desired_modified_at.is_some_and(|desired| {
-            fs::metadata(&destination)
-                .and_then(|metadata| metadata.modified())
-                .map_or(true, |current| !system_times_match(current, desired))
-        });
-        let outcome = match fs::read(&destination) {
-            Ok(existing) if sha256(&existing) == resource.sha256 => WriteOutcome::Unchanged,
-            Ok(_) => WriteOutcome::Updated,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => WriteOutcome::Created,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not read {}", destination.display()));
-            }
-        };
-        if outcome != WriteOutcome::Unchanged {
-            atomic_write(&destination, &resource.content)?;
-        }
-        if let Some(modified_at) = desired_modified_at {
-            set_modified_at(&destination, modified_at)?;
-        }
-        if outcome == WriteOutcome::Unchanged && metadata_needs_update {
-            return Ok(WriteOutcome::MetadataUpdated);
-        }
-        Ok(outcome)
+        write_file(&destination, resource, self.desired_modified_at(resource))
     }
 }
 
-fn slash_path(path: &Path) -> Result<String> {
+pub(super) fn collect_tree<DirectoryFilter, FileFilter>(
+    base: &Path,
+    prefix: &Path,
+    kind: ResourceKind,
+    discovery: &mut Discovery,
+    directory_filter: DirectoryFilter,
+    file_filter: FileFilter,
+) -> Result<()>
+where
+    DirectoryFilter: Fn(&DirEntry) -> bool,
+    FileFilter: Fn(&Path) -> bool,
+{
+    if !base
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Ok(());
+    }
+
+    for entry in WalkDir::new(base)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !entry.file_type().is_dir() || directory_filter(entry))
+    {
+        let entry = entry.with_context(|| format!("could not walk {}", base.display()))?;
+        if !entry.file_type().is_file() || entry.path_is_symlink() || !file_filter(entry.path()) {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(base)
+            .context("discovered file escaped its resource root")?;
+        let path = slash_path(&prefix.join(relative))?;
+        collect_file(entry.path(), path, kind, discovery)?;
+    }
+    Ok(())
+}
+
+pub(super) fn collect_file(
+    source: &Path,
+    path: String,
+    kind: ResourceKind,
+    discovery: &mut Discovery,
+) -> Result<()> {
+    let metadata = source
+        .metadata()
+        .with_context(|| format!("could not inspect {}", source.display()))?;
+    if metadata.len() > MAX_RESOURCE_BYTES {
+        discovery.warnings.push(format!(
+            "Skipped {} because it is larger than 64 MiB.",
+            source.display()
+        ));
+        return Ok(());
+    }
+    let content = fs::read(source)
+        .with_context(|| format!("could not read resource {}", source.display()))?;
+    let modified_at = metadata
+        .modified()
+        .with_context(|| format!("could not read modification time for {}", source.display()))?;
+    discovery.resources.push(LocalResource {
+        kind,
+        path,
+        content,
+        source: source.to_path_buf(),
+        modified_at,
+    });
+    Ok(())
+}
+
+pub(super) fn write_file(
+    destination: &Path,
+    resource: &RemoteResource,
+    desired_modified_at: Option<SystemTime>,
+) -> Result<WriteOutcome> {
+    let metadata_needs_update = desired_modified_at.is_some_and(|desired| {
+        fs::metadata(destination)
+            .and_then(|metadata| metadata.modified())
+            .map_or(true, |current| !system_times_match(current, desired))
+    });
+    let outcome = match fs::read(destination) {
+        Ok(existing) if sha256(&existing) == resource.sha256 => WriteOutcome::Unchanged,
+        Ok(_) => WriteOutcome::Updated,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WriteOutcome::Created,
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", destination.display()));
+        }
+    };
+    if outcome != WriteOutcome::Unchanged {
+        atomic_write(destination, &resource.content, desired_modified_at)?;
+    } else if metadata_needs_update && let Some(modified_at) = desired_modified_at {
+        set_modified_at(destination, modified_at)?;
+        return Ok(WriteOutcome::MetadataUpdated);
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn slash_path(path: &Path) -> Result<String> {
     let mut parts = Vec::new();
     for component in path.components() {
         match component {
@@ -498,7 +492,7 @@ fn session_belongs_to_project(path: &Path, project_root: &Path) -> bool {
     session_cwd(path).is_some_and(|cwd| path_is_within(&cwd, project_root))
 }
 
-fn session_cwd(path: &Path) -> Option<PathBuf> {
+pub(super) fn session_cwd(path: &Path) -> Option<PathBuf> {
     let Ok(file) = fs::File::open(path) else {
         return None;
     };
@@ -518,12 +512,12 @@ fn session_cwd(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn path_is_within(candidate: &Path, root: &Path) -> bool {
+pub(super) fn path_is_within(candidate: &Path, root: &Path) -> bool {
     let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
     candidate.starts_with(root)
 }
 
-fn latest_history_timestamp(content: &[u8]) -> Option<SystemTime> {
+pub(super) fn latest_history_timestamp(content: &[u8]) -> Option<SystemTime> {
     std::str::from_utf8(content)
         .ok()?
         .lines()
@@ -558,7 +552,7 @@ fn parse_unix(value: i64) -> Option<SystemTime> {
     }
 }
 
-fn reject_symlink_ancestors(root: &Path, destination: &Path) -> Result<()> {
+pub(super) fn reject_symlink_ancestors(root: &Path, destination: &Path) -> Result<()> {
     let relative = destination.strip_prefix(root).with_context(|| {
         format!(
             "destination {} escaped {}",
@@ -584,7 +578,7 @@ fn reject_symlink_ancestors(root: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+fn atomic_write(path: &Path, content: &[u8], modified_at: Option<SystemTime>) -> Result<()> {
     let parent = path
         .parent()
         .context("destination has no parent directory")?;
@@ -594,6 +588,14 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     temporary
         .write_all(content)
         .with_context(|| format!("could not write a temporary file in {}", parent.display()))?;
+    if let Some(modified_at) = modified_at {
+        temporary
+            .as_file()
+            .set_times(FileTimes::new().set_modified(modified_at))
+            .with_context(|| {
+                format!("could not set the modification time for {}", path.display())
+            })?;
+    }
     temporary
         .persist(path)
         .map_err(|error| error.error)

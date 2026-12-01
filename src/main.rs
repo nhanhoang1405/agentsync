@@ -1,11 +1,14 @@
 use std::io::IsTerminal;
 
-use agentsync::{config::Config, service, tui};
+use agentsync::{background, config::Config, service, tui};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "Browse and synchronize Codex skills and histories")]
+#[command(
+    version,
+    about = "Browse and synchronize Codex and Claude Code skills and histories"
+)]
 struct Args {
     /// SQL connection URL (or use the saved connection)
     #[arg(long, global = true)]
@@ -18,19 +21,43 @@ struct Args {
 enum Command {
     /// Sync owned global resources and discovered local projects; newer files win
     SyncAll,
+    /// Run scheduled sync in the foreground for a service manager
+    Background,
+    /// Start the detached 30-minute sync worker
+    StartBackground,
+    /// Request the worker to stop after its current operation
+    StopBackground,
 }
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    let config = match args.database_url {
-        Some(url) => Some(Config::from_url(url)),
-        None => Config::load_optional()?,
+    let config = || match &args.database_url {
+        Some(url) => Ok(Some(Config::from_url(url.clone()))),
+        None => Config::load_optional(),
     };
     match args.command {
         Some(Command::SyncAll) => {
-            let config = config.context("a SQL connection URL is required: use --database-url or AGENTSYNC_DATABASE_URL, or connect once in the TUI")?;
+            let config = config()?.context("a SQL connection URL is required: use --database-url or AGENTSYNC_DATABASE_URL, or connect once in the TUI")?;
             let result = service::sync_all(&config)?;
             println!("{}", tui::summary(&result));
+            Ok(())
+        }
+        Some(Command::Background) => background::run(args.database_url.as_deref()),
+        Some(Command::StartBackground) => {
+            config()?
+                .context("configure a database before starting background sync")?
+                .validate()?;
+            background::start(args.database_url.as_deref())
+        }
+        Some(Command::StopBackground) => {
+            println!(
+                "{}",
+                if background::stop()? {
+                    "Background sync will stop."
+                } else {
+                    "Background sync is already stopped."
+                }
+            );
             Ok(())
         }
         None => {
@@ -38,6 +65,10 @@ fn run() -> Result<()> {
                 bail!(
                     "the TUI requires a terminal; use agentsync sync-all for noninteractive sync"
                 );
+            }
+            let config = config()?;
+            if config.is_some() && background::enabled() {
+                background::start(args.database_url.as_deref())?;
             }
             tui::run(config)
         }

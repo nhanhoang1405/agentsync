@@ -1,4 +1,5 @@
 """Real Linux/Unix terminal acceptance checks; no database required."""
+import base64
 import os
 from pathlib import Path
 import tempfile
@@ -14,7 +15,8 @@ def main():
         home, project, _, _ = fixture(directory)
         env = {"CODEX_HOME": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}
         for width, height in [(72, 26), (80, 26), (100, 30), (120, 40), (160, 48)]:
-            with TuiSession(BINARY, env=env, width=width, height=height, cwd=project) as s:
+            clipboard_env = {**env, "AGENTSYNC_CLIPBOARD": "terminal"} if width == 72 else env
+            with TuiSession(BINARY, env=clipboard_env, width=width, height=height, cwd=project) as s:
                 s.wait_for("sample [global]")
                 assert "Browse | /" not in s.screen.text
                 s.send(b"\r")
@@ -31,6 +33,13 @@ def main():
                     assert label in s.screen.text, s.screen.text
                 s.send(b"\t")  # Reader focus.
                 s.send(b"\x01\x03")  # Select all and copy full document.
+                s.settle()
+                assert "Copied" not in s.screen.text
+                if width == 72:
+                    copied = base64.b64decode(s.screen.clipboard).decode()
+                    assert copied.startswith("# Fixture skill\nhello 世界"), repr(copied)
+                else:
+                    assert s.screen.clipboard is None
                 s.send(b"/")
                 s.wait_for("Filter the browser")
                 s.send(b"\x16")  # Internal clipboard round trip into editable filter.

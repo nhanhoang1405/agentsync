@@ -42,7 +42,7 @@ impl Item {
                 s.name, s.scope, s.author_email, s.visibility, s.sync_version
             ),
             Self::Project(p) => format!("{} ({} chats)", p.name, p.session_count),
-            Self::Session(s) => s.title.clone(),
+            Self::Session(s) => format!("[{}] {}", s.agent, s.title),
         }
     }
     fn document(&self) -> String {
@@ -62,6 +62,10 @@ impl Item {
                 s.visibility,
                 s.sync_version,
                 s.files.len()
+            ),
+            Self::Project(p) if p.path == service::ARCHIVED_SESSIONS => format!(
+                "{}\n{} conversations\n\nEnter: browse conversations\nCtrl+S: sync all",
+                p.name, p.session_count
             ),
             Self::Project(p) => format!(
                 "{}\n{}\n{} conversations\n\nEnter: browse conversations\nF5: sync this project's history\nCtrl+S: sync all",
@@ -89,7 +93,7 @@ enum Update {
     Items(Vec<Item>),
     Document(String),
     Done(String, Option<PullRequest>),
-    Connected(Config),
+    Connected(Config, Option<String>),
 }
 enum Dialog {
     Connection,
@@ -208,7 +212,7 @@ impl App {
                 Action::Sessions(p) => Ok(Update::Items(service::list_sessions(&p.path)?.into_iter().map(Item::Session).collect())),
                 Action::Read(s) => {
                     let session = service::load_session(&s.path)?;
-                    let mut document = format!("{}\n{}\n", session.summary.title, session.summary.project_path);
+                    let mut document = format!("{} [{}]\n{}\n", session.summary.title, session.summary.agent, session.summary.project_path);
                     for message in session.messages { document.push_str(&format!("\n[{}] {}\n{}\n", message.role, message.timestamp.as_deref().unwrap_or(""), message.content)); }
                     Ok(Update::Document(document))
                 }
@@ -328,10 +332,17 @@ impl App {
                         self.dialog = Some(Dialog::Overwrite(request));
                     }
                 }
-                Ok(Update::Connected(config)) => {
+                Ok(Update::Connected(config, background_error)) => {
                     self.config = Some(config);
                     self.dialog = None;
-                    self.status = "Connected. URL saved privately in config.toml.".into();
+                    self.status = background_error.map_or_else(
+                        || "Connected. URL saved privately in config.toml.".into(),
+                        |error| {
+                            format!(
+                                "Error: connected, but background sync could not start: {error}"
+                            )
+                        },
+                    );
                     if let Some(action) = self.pending.take() {
                         self.action(action);
                     }
@@ -375,10 +386,14 @@ impl App {
     }
     fn main_sync(&mut self) {
         if self.tab == 2
-            && let Some(p) = self.project.clone().or_else(|| match self.selected() {
-                Some(Item::Project(p)) => Some(p),
-                _ => None,
-            })
+            && let Some(p) = self
+                .project
+                .clone()
+                .or_else(|| match self.selected() {
+                    Some(Item::Project(p)) => Some(p),
+                    _ => None,
+                })
+                .filter(|p| p.path != service::ARCHIVED_SESSIONS)
         {
             self.action(Action::History(p));
             return;
@@ -419,7 +434,16 @@ impl App {
                     return;
                 }
                 self.dialog = Some(Dialog::Connection);
-                self.spawn(move || Ok(Update::Connected(config.connect_and_save()?)));
+                self.spawn(move || {
+                    let config = config.connect_and_save()?;
+                    let mut background_error = None;
+                    if !cfg!(test) && crate::background::enabled() {
+                        background_error = crate::background::start(None)
+                            .err()
+                            .map(|error| error.to_string());
+                    }
+                    Ok(Update::Connected(config, background_error))
+                });
             }
             Some(Dialog::Filter) => {
                 self.filter = ui::value(&self.input);
@@ -508,7 +532,6 @@ impl App {
                         self.selected_row().map_or(String::new(), |row| row.label)
                     };
                     self.clipboard.copy(text);
-                    self.status = "Copied (desktop clipboard or internal fallback)".into();
                     return false;
                 }
                 K::Char('s') => {
@@ -778,6 +801,31 @@ mod tests {
         app.key(KeyEvent::new(K::F(5), M::NONE));
         assert!(app.dialog.is_none(), "hidden controls cannot start a sync");
     }
+    #[test]
+    fn workbench_reader_and_dialog_use_the_terminal_background() {
+        let mut app = App::empty(None);
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        for dialog in [
+            None,
+            Some(Dialog::Connection),
+            Some(Dialog::Filter),
+            Some(Dialog::Help),
+        ] {
+            app.dialog = dialog;
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+            assert_eq!(
+                buffer[(app.geometry.output.x + 2, app.geometry.output.y + 2)].bg,
+                Color::Reset
+            );
+            let field = app.geometry.field;
+            if !field.is_empty() {
+                assert_eq!(buffer[(field.x + 2, field.y + 1)].bg, Color::Reset);
+            }
+        }
+    }
+
     #[test]
     fn focus_cycles_dialog_cancellation_and_blank_clicks_are_safe() {
         let mut app = App::empty(None);

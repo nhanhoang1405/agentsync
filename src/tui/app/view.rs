@@ -3,7 +3,6 @@ use super::*;
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         self.geometry = Geometry::default();
-        ui::background(frame);
         self.too_small = frame.area().width < 72 || frame.area().height < 26;
         if self.too_small {
             frame.render_widget(
@@ -131,10 +130,7 @@ impl App {
     fn draw_dialog(&mut self, frame: &mut Frame) {
         let area = ui::centered(frame.area(), 68, 22);
         frame.render_widget(Clear, area);
-        frame.render_widget(
-            ui::panel("AgentSync", true).style(Style::default().bg(ui::BG)),
-            area,
-        );
+        frame.render_widget(ui::panel("AgentSync", true), area);
         let inner = area.inner(Margin::new(2, 1));
         let rows = Layout::vertical([
             Constraint::Min(4),

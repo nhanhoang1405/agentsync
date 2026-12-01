@@ -15,12 +15,14 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "lowercase")]
 pub enum AgentName {
     Codex,
+    Claude,
 }
 
 impl AgentName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
+            Self::Claude => "claude",
         }
     }
 }

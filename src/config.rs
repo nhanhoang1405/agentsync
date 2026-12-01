@@ -1,7 +1,8 @@
 //! Local application configuration and first-run onboarding.
 
 use std::{
-    env, fs,
+    env,
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -155,6 +156,18 @@ pub fn config_path() -> Result<PathBuf> {
     let directories = ProjectDirs::from("dev", "agentsync", "agentsync")
         .context("could not locate the operating system configuration directory")?;
     Ok(directories.config_dir().join("config.toml"))
+}
+
+pub(crate) fn open_lock(path: &Path) -> Result<File> {
+    let parent = path.parent().context("lock file has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))
 }
 
 pub fn redact_database_url(url: &str) -> String {

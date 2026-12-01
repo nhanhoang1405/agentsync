@@ -11,6 +11,7 @@ class Screen:
         self.x = self.y = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending = ""
+        self.clipboard = None
 
     @property
     def text(self):
@@ -19,6 +20,15 @@ class Screen:
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
         while self.pending:
+            if self.pending.startswith("\x1b]"):
+                match = re.match(r"\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)", self.pending)
+                if not match:
+                    return
+                command = match[1].split(";", 2)
+                if len(command) == 3 and command[0] == "52":
+                    self.clipboard = command[2]
+                self.pending = self.pending[match.end():]
+                continue
             if self.pending.startswith("\x1b["):
                 match = re.match(r"\x1b\[([0-?]*)([ -/]*)([@-~])", self.pending)
                 if not match:

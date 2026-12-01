@@ -1,131 +1,129 @@
 # AgentSync
 
-AgentSync is a Rust terminal app for browsing and synchronizing Codex skills and conversation history through Postgres, SQLite, MySQL/MariaDB, or libSQL/Turso. It includes a noninteractive `sync-all` command. No GUI, settings screen, or Markdown rendering is used.
-
-## Install
-
-Requires Rust 1.88 or newer, Cargo, and a C compiler for bundled SQLite. Install from the GitHub `main` branch:
-
-```sh
-cargo install --git https://github.com/nhanhoang1405/agentsync --branch main --locked agentsync
-```
-
-Ensure Cargo's binary directory (`~/.cargo/bin` on Linux/macOS, `%USERPROFILE%\.cargo\bin` on Windows) is on your `PATH`.
-
-Update an existing installation with:
-
-```sh
-cargo install --git https://github.com/nhanhoang1405/agentsync --branch main --locked --force agentsync
-```
+A Rust terminal app for browsing and synchronizing Codex and Claude Code skills and conversation history. Navigate with arrows, Tab, Enter, and the mouse. AgentSync uses your terminal's colors and works with PostgreSQL, SQLite, MySQL, MariaDB, and libSQL/Turso.
 
 ## Run
 
+Requires Rust 1.88 or newer, a C compiler for bundled SQLite, and a terminal of at least **72 × 26** characters. A larger terminal gives the file and conversation reader more room.
+
 ```sh
+cargo run --release --locked
+```
+
+Install directly from GitHub:
+
+```sh
+cargo install --git https://github.com/nhanhoang1405/agentsync --branch main --locked
 agentsync
 ```
 
-Browse local skills and project conversations without a database. Select **Remote skills**, push, pull, or sync to enter your SQL connection URL. This is the only required input. AgentSync validates the connection, applies the existing idempotent schema migrations, and saves the URL in the per-user config directory (`~/.config/agentsync/config.toml` on Linux). The file contains credentials in plain text and uses mode `0600` on Unix.
+To install the executable from a local checkout:
 
-Alternatively, provide the URL without saving it:
+```sh
+cargo install --path . --locked
+agentsync
+```
+
+Keep Cargo's bin directory on your `PATH` (`~/.cargo/bin` on Linux and macOS, `%USERPROFILE%\.cargo\bin` on Windows). Run the GitHub install command again with `--force` to update an existing installation.
+
+Start without a database to browse local skills and conversations. To try sync without a database server, enter `sqlite://agentsync.db` in the connection dialog.
+
+## Connect
+
+Select **Remote skills** or initiate a sync, push, or pull. Enter a SQL connection URL in the dialog. AgentSync checks the connection, creates or upgrades the archive schema, and saves the URL under the platform config directory (normally `~/.config/agentsync/config.toml` on Linux, respecting `XDG_CONFIG_HOME`). The saved file can contain credentials and uses mode `0600` on Unix. Percent-encode special characters in URL credentials.
+
+| Backend | URL example |
+| --- | --- |
+| PostgreSQL | `postgres://user:password@host:5432/agentsync` (also `postgresql://`) |
+| SQLite | `sqlite://agentsync.db` or `sqlite:///absolute/path/agentsync.db` |
+| MySQL 8.0.16+ | `mysql://user:password@host:3306/agentsync` |
+| MariaDB 10.6+ | `mariadb://user:password@host:3306/agentsync` |
+| libSQL/Turso | `libsql://your-database.turso.io` |
+
+Supply a connection without saving it using `--database-url` or the environment:
 
 ```sh
 export AGENTSYNC_DATABASE_URL='postgres://user:password@localhost:5432/agentsync'
 agentsync
 agentsync sync-all
-# Or supply --database-url to either command.
 ```
 
-`agentsync sync-all` also works with a previously saved connection and exits with a nonzero status on failure. It prints upload, download, metadata, unchanged, and conflict counts. It never opens the terminal UI or prompts for input.
+SQLite creates a file when its parent directory exists. Use `?mode=rw` to require an existing file. SQLite needs a writable, persistent archive. Saved relative paths become absolute when you connect. Sharing a local SQLite archive requires sharing or moving the file.
 
-Supported database URLs:
-
-| Backend | URL example |
-| --- | --- |
-| Postgres | `postgres://user:password@host:5432/agentsync` (also `postgresql://`) |
-| libSQL/Turso | `libsql://your-database.turso.io` |
-| SQLite | `sqlite://agentsync.db` or `sqlite:///absolute/path/agentsync.db` |
-| MySQL 8.0.16+ | `mysql://user:password@host:3306/agentsync` |
-| MariaDB 10.6+ | `mariadb://user:password@host:3306/agentsync` |
-
-For Turso, use the database URL and a database auth token:
+For Turso, use a database auth token with write permissions:
 
 ```sh
 export TURSO_AUTH_TOKEN='your-turso-database-auth-token'
-agentsync sync-all --database-url 'libsql://agentsync-chinhan1405.aws-ap-southeast-1.turso.io'
+agentsync sync-all --database-url 'libsql://your-database.turso.io'
 ```
 
-The same URL works in the TUI. `TURSO_AUTH_TOKEN` is read at connection time and is not saved in config.toml. Alternatively, include `?authToken=TOKEN` in the URL (`auth_token` is also accepted); this takes precedence over the environment token and is saved with the URL in the private config file. Use a token with write permissions: sync initializes tables and uploads data. `libsql://` uses verified HTTPS through the official [libSQL Rust client](https://docs.rs/libsql/latest/libsql/struct.Builder.html). HTTPS libSQL endpoints are also accepted; plain HTTP is allowed only for loopback development servers.
+The TUI accepts the same URL. The environment token stays out of the saved file. A URL parameter `authToken` or `auth_token` overrides the environment and is saved with the URL. libSQL verifies HTTPS. Plain HTTP is available for loopback development servers.
 
-Remote libSQL uses the SQLite schema and a stable archive identity (`libsql@remote`). Tokens granting access to the same archive share that identity; rotating a token does not create another author. History stays private in application queries and schema constraints, while the database token controls access to the archive itself.
+PostgreSQL and MySQL/MariaDB derive your archive identity from the authenticated database login and reuse an existing matching author where possible. Devices using the same login share resources. SQLite uses `sqlite@local`, and libSQL uses `libsql@remote` within the archive. Database or filesystem credentials control access to the archive itself.
 
-For a local SQLite archive:
+PostgreSQL uses the operating system's TLS trust. MySQL/MariaDB verifies certificates and hostnames using bundled public certificate roots. Use `ssl-ca` for a private CA or `?ssl-mode=DISABLED` for an explicitly configured plaintext development server. Legacy saved CA paths also work.
 
-```sh
-agentsync sync-all --database-url 'sqlite://agentsync.db'
-```
+## Browse skills and conversations
 
-SQLite creates the database file if missing; its parent directory must exist. Newly created files use Unix mode `0600`. `?mode=rw` opens an existing file only. In-memory and read-only SQLite URLs are rejected because sync needs persistent writable storage. Saved SQLite URLs use absolute paths, so changing directories does not silently select a different archive. SQLite uses a single archive identity (`sqlite@local`); anyone with filesystem access to that archive can access its contents. Move or share the archive file to use it on another device; it does not provide a network server.
-
-Postgres and MySQL/MariaDB derive author identity from the authenticated database login. Existing saved author emails are preserved and a unique legacy author registered to the login is reused. New identities use `<hex-encoded-role>@postgres` or `<hex-encoded-login>@mysql`. Multiple legacy authors on one login require the original config file to disambiguate. Devices sharing a database login share its resources; use distinct logins for distinct users.
-
-Postgres retains its existing schema, migrations, and immutable skill-version archives. Partial skill sync snapshots include unchanged files; repeated migrations preserve older snapshots. SQLite/libSQL and MySQL/MariaDB use their corresponding versioned schemas, storing timestamps in UTC microseconds. Schema initialization is idempotent; selecting another backend does not copy data between databases.
-
-MySQL/MariaDB verifies TLS certificates and hostnames by default. For a local server configured without TLS, explicitly use `?ssl-mode=DISABLED`. MySQL/MariaDB uses the driver's bundled public certificate roots; private CAs can be specified with `ssl-ca` in the URL. Postgres uses operating-system trust and supports legacy saved CA paths. Legacy saved CA paths are also accepted for MySQL/MariaDB. SQLite requires no server or TLS configuration.
-
-## Terminal controls
-
-The minimum terminal size is **72 × 26** cells.
-
-| Key | Action |
+| Control | Action |
 | --- | --- |
 | Alt+1 / Alt+2 / Alt+3 | Local skills / remote skills / project history |
-| Tab / Shift+Tab | Switch browser and reader; cycle controls in a dialog |
-| Arrows, Enter, Esc | Select, open, go back or dismiss a dialog |
-| F5 | Sync all, or sync history for the selected/open project |
+| Tab / Shift+Tab | Switch browser and reader or cycle dialog controls |
+| Arrows / Enter / Esc | Navigate, open, go back, or dismiss a dialog |
+| F5 | Sync all, or sync history for the selected project |
 | Ctrl+S | Sync all from any workbench tab |
 | F6 / F7 | Push local skill / pull remote skill |
 | F8 | Toggle push visibility (private by default) |
 | F3 / `/` | Refresh / filter by name, scope, or author |
-| F1 | Help |
 | Ctrl+A / Shift+arrows / Ctrl+C | Select all / select text / copy |
-| Ctrl+V, Ctrl+Z / Ctrl+Y | Paste, undo / redo in URL and filter fields |
-| Ctrl+Q | Quit after a running operation completes |
+| Ctrl+V / Ctrl+Z / Ctrl+Y | Paste / undo / redo in editable fields |
+| F1 | Help |
+| Ctrl+Q | Quit the TUI after its current operation |
 
-Skills use an expandable tree: Enter or Right opens a skill or directory, Left collapses it or selects its parent, and selecting a file displays only that file. Click folders to toggle them and click files to read them. F6/F7 still synchronize the entire selected skill. Click tabs and buttons, click a project or conversation to select it, and click it again to open it. Click or drag text in the reader to select it. Mouse wheel scrolls the panel under the pointer; Shift+wheel scrolls text horizontally. All skill files and chat messages are shown as plain text. Output is read-only. The clipboard uses a desktop provider with an internal fallback (`AGENTSYNC_CLIPBOARD=internal` forces the fallback). Bracketed paste is supported; single-line inputs strip newlines.
+Enter or Right expands skill folders. Selecting a file loads that file in the plain-text reader. F6 and F7 synchronize the entire skill. History lists Codex and Claude Code conversations together and labels their source. **Archived sessions** contains transcripts whose checkout is unavailable or unknown.
 
-Database and filesystem work runs in the background. Operations are allowed to finish before quitting. Errors can leave earlier uploads or writes committed; rerun sync to converge.
+### Mouse
 
-## Sync behavior
+- Click tabs and toolbar buttons to switch views and run actions.
+- Click a folder to toggle it or a file to read it. Click a project or conversation to select it, then click again to open it.
+- Click or drag in the reader to position the cursor or select text. Scroll the panel under the pointer. Shift+wheel scrolls horizontally.
 
-`sync-all` synchronizes **your own skills and histories**, in global scope and every discovered local project. Projects come from Codex configuration, session working directories, and the current directory. It does not create missing project checkouts or synchronize `AGENTS.md` or MCP configuration. Remote resources from other authors require explicit skill pull.
+## Copy and paste
 
-Missing files are copied in either direction; newer modification time wins when both sides exist. Equal timestamps with different content prefer the remote file. Existing skill visibility is preserved; newly uploaded skills default to private. Histories are always private, enforced in both the application and database. Deletions are not propagated. Project history may also appear in the global history archive.
+Ctrl+C copies selected text, the whole text field if there is no selection, or the selected browser label. It silently writes to the terminal's system clipboard via OSC 52 and keeps an internal copy. The terminal must allow OSC 52 clipboard writes.
 
-Individual skill push uploads every file in that skill, using the chosen visibility. Individual pull skips differing local files and offers an explicit overwrite confirmation. Nonconflicting files may already be written before this prompt. Remote paths are validated, SHA-256 checksums are checked, symlinks are rejected, and modification times are preserved.
+Ctrl+V reads the desktop clipboard when available and falls back to the internal copy. Set `AGENTSYNC_CLIPBOARD=internal` to use the internal clipboard alone. Terminal paste shortcuts such as Ctrl+Shift+V also work. Bracketed paste is supported, and single-line inputs strip line breaks.
 
-| Scope | Resource | Local source or destination |
-| --- | --- | --- |
-| global | skills | `$CODEX_HOME/skills`, excluding `.system` |
-| global | histories | `$CODEX_HOME/history.jsonl` and `$CODEX_HOME/sessions/**/*.jsonl` |
-| project | skills | `<project>/.agents/skills` and `<project>/.codex/skills` |
-| project | histories | Codex sessions recorded inside the project |
+## Sync skills and sessions
 
-`CODEX_HOME` defaults to `~/.codex`. Project keys use the Git remote when available, with a directory-name fallback. Server database access controls remain necessary when crossing trust boundaries.
+`agentsync sync-all` synchronizes your own skills and histories in both directions. It uses the same connection as the TUI, prints upload, download, metadata, unchanged, and conflict counts, and exits nonzero on failure. The TUI runs sync operations in the background while you browse.
 
-## Development
+| Scope | Resource | Codex | Claude Code |
+| --- | --- | --- | --- |
+| Global | Skills | `$CODEX_HOME/skills` (excluding `.system`) | `$CLAUDE_CONFIG_DIR/skills` |
+| Global | History | `$CODEX_HOME/history.jsonl`, `$CODEX_HOME/sessions/**/*.jsonl` | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` |
+| Project | Skills | `.agents/skills` and `.codex/skills` | `.claude/skills` |
+| Project | History | Sessions recorded under the project | Sessions recorded under the project |
 
-To install from a local checkout:
+`CODEX_HOME` defaults to `~/.codex` and `CLAUDE_CONFIG_DIR` defaults to `~/.claude`. Skill files share one SQL archive and are mirrored to the detected agent installations. Agent-specific tools or references inside a skill still need to be available in the app that runs it.
+
+Projects come from Codex configuration, both agents' recorded working directories, and the current directory. The Git remote identifies matching checkouts across devices, with a directory-name fallback. Each transcript keeps its original JSONL format and can be read in AgentSync alongside the other app's transcripts. Native resume depends on the originating app and its working-directory rules. Claude chat history outside Claude Code is outside these local paths.
+
+Missing files copy in either direction. When contents differ, the newest modification time wins, with the remote copy winning ties. Existing skill visibility is kept. New skills default to private and history is always private. Deletes are local. Individual pull prompts before overwriting conflicting local skill files. Paths, symlinks, and SHA-256 hashes are checked during restore. An interrupted sync may leave earlier changes committed. Run sync again to finish.
+
+### Background sync
+
+Once a connection is configured, opening AgentSync starts one detached worker per config directory. It runs the same `sync-all` operation every 30 minutes, starting 30 minutes after launch. Ctrl+Q closes the TUI while the worker continues. Logs go to `background.log` next to `config.toml`.
 
 ```sh
-cargo install --path . --locked
+agentsync start-background  # Start the worker without opening the TUI.
+agentsync stop-background   # Stop after any current sync finishes.
+agentsync background        # Run in the foreground for a service manager.
 ```
 
-```sh
-docker compose up -d --wait postgres
-export AGENTSYNC_DATABASE_URL='postgres://agentsync:agentsync-dev-only@localhost:55432/agentsync'
-cargo run --locked
-cargo run --locked -- sync-all
-```
+The worker inherits environment variables from the process that starts it. Restart it to pick up environment changes. Use `AGENTSYNC_BACKGROUND=off agentsync` to open the TUI without starting a worker. After a reboot, open AgentSync or start the worker again.
+
+## Validate
 
 ```sh
 cargo fmt --all -- --check
@@ -136,28 +134,32 @@ python3 scripts/tui_smoke.py
 python3 scripts/sqlite_smoke.py
 ```
 
-The optional Postgres integration smoke test needs a disposable, empty database and uses isolated local fixtures:
+The Unix smoke tests use isolated agent homes and a pseudo-terminal. SQLite needs no external server.
+
+For PostgreSQL development:
+
+```sh
+docker compose up -d --wait postgres
+export AGENTSYNC_DATABASE_URL='postgres://agentsync:agentsync-dev-only@localhost:55432/agentsync'
+cargo run --locked -- sync-all
+```
+
+Use a disposable database for each optional server smoke test:
 
 ```sh
 AGENTSYNC_TEST_DATABASE_URL='postgres://user:password@localhost/testdb' python3 scripts/sync_smoke.py
-# Verify legacy skill archives using a separate empty database:
 AGENTSYNC_TEST_DATABASE_URL='postgres://user:password@localhost/versiontestdb' python3 scripts/postgres_version_smoke.py
-```
-
-For a disposable, empty MySQL/MariaDB test database:
-
-```sh
 AGENTSYNC_TEST_MYSQL_URL='mysql://user:password@localhost/testdb?ssl-mode=DISABLED' cargo test --locked mysql_contract -- --ignored
-# Run the full TUI/CLI smoke test against a separate empty test database:
 AGENTSYNC_TEST_MYSQL_URL='mysql://user:password@localhost/smokedb?ssl-mode=DISABLED' python3 scripts/sql_server_smoke.py
-```
-
-For a disposable, empty local libSQL server (Turso credentials are not needed for these fixtures):
-
-```sh
 AGENTSYNC_TEST_LIBSQL_URL='http://127.0.0.1:8080' cargo test --locked libsql_storage_contract -- --ignored
-# Use a separate empty server/database for the CLI/TUI smoke test:
 AGENTSYNC_TEST_LIBSQL_URL='http://127.0.0.1:8081' python3 scripts/libsql_smoke.py
 ```
 
-Distribution uses Cargo installation from GitHub source. The terminal CI checks Linux, macOS, Windows, and the minimum Rust version, with database integration jobs for Postgres, MySQL/MariaDB and libSQL. Agent adapters remain behind `src/agent/mod.rs`; shared services live in `src/service.rs`.
+## Code layout
+
+- `src/main.rs` handles command-line dispatch and `src/background.rs` runs scheduled sync.
+- `src/tui/` handles terminal setup, workbench navigation, dialogs, and clipboard.
+- `src/agent/` handles Codex and Claude Code file layout and resource I/O.
+- `src/history.rs` reads both JSONL transcript formats.
+- `src/service.rs` implements sync, archive visibility, and shared project browsing.
+- `src/db/` and `migrations/` implement storage for each database.

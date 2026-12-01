@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sync-") as directory:
         home, project, skill, session = fixture(directory)
         config = Path(directory) / "config"
-        env = {**os.environ, "CODEX_HOME": str(home), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(home.parent / "claude"), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)

@@ -1,4 +1,4 @@
-//! Codex JSONL session parsing for human-friendly chat rendering.
+//! Codex and Claude Code JSONL session parsing for human-friendly chat rendering.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
+
+use crate::model::AgentName;
 
 const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -33,6 +35,7 @@ static SESSION_SUMMARIES: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = Onc
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
+    pub agent: AgentName,
     pub id: String,
     pub path: String,
     pub project_path: String,
@@ -58,6 +61,13 @@ pub struct ChatMessage {
 }
 
 pub fn discover_sessions(sessions_root: &Path) -> Result<Vec<SessionSummary>> {
+    discover_agent_sessions(sessions_root, AgentName::Codex)
+}
+
+pub fn discover_agent_sessions(
+    sessions_root: &Path,
+    agent: AgentName,
+) -> Result<Vec<SessionSummary>> {
     if !sessions_root.is_dir() {
         return Ok(Vec::new());
     }
@@ -67,10 +77,16 @@ pub fn discover_sessions(sessions_root: &Path) -> Result<Vec<SessionSummary>> {
         .map_err(|_| anyhow::anyhow!("session summary cache is unavailable"))?;
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
-    for entry in WalkDir::new(sessions_root).follow_links(false) {
+    let mut entries = WalkDir::new(sessions_root)
+        .follow_links(false)
+        .follow_root_links(false);
+    if agent == AgentName::Claude {
+        entries = entries.min_depth(2).max_depth(2);
+    }
+    for entry in entries {
         let entry = entry.with_context(|| {
             format!(
-                "could not scan Codex sessions in {}",
+                "could not scan {agent} sessions in {}",
                 sessions_root.display()
             )
         })?;
@@ -86,8 +102,12 @@ pub fn discover_sessions(sessions_root: &Path) -> Result<Vec<SessionSummary>> {
                 modified_at: metadata.modified().ok(),
             };
             let summary = match cache.get(&path) {
-                Some(cached) if cached.fingerprint == fingerprint => cached.summary.clone(),
-                _ => match read_session_summary(&path, &metadata) {
+                Some(cached)
+                    if cached.fingerprint == fingerprint && cached.summary.agent == agent =>
+                {
+                    cached.summary.clone()
+                }
+                _ => match read_session_summary(&path, &metadata, agent) {
                     Ok(summary) => {
                         cache.insert(
                             path,
@@ -119,6 +139,10 @@ pub fn clear_session_cache() {
 }
 
 pub fn read_session(path: &Path) -> Result<ChatSession> {
+    read_agent_session(path, AgentName::Codex)
+}
+
+pub(crate) fn read_agent_session(path: &Path, agent: AgentName) -> Result<ChatSession> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not inspect session {}", path.display()))?;
     if metadata.len() > MAX_SESSION_BYTES {
@@ -133,24 +157,15 @@ pub fn read_session(path: &Path) -> Result<ChatSession> {
         .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
         .collect::<Vec<_>>();
 
-    let metadata_record = records
-        .iter()
-        .find(|record| record.get("type").and_then(Value::as_str) == Some("session_meta"));
-    let project_path = metadata_record
-        .and_then(|record| record.pointer("/payload/cwd"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let started_at = timestamp(metadata_record)
-        .or_else(|| records.first().and_then(|record| timestamp(Some(record))));
-    let id = metadata_record
-        .and_then(|record| record.pointer("/payload/id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| path.file_stem()?.to_str().map(str::to_owned))
-        .unwrap_or_else(|| path.display().to_string());
-
-    let messages = parse_messages(&records);
+    let mut identity = SessionIdentity::default();
+    for record in &records {
+        identity.observe(record);
+    }
+    let messages = if agent == AgentName::Claude {
+        records.iter().filter_map(claude_message).collect()
+    } else {
+        parse_messages(&records)
+    };
     let title = messages
         .iter()
         .find(|message| message.role == "user" && !is_context_message(&message.content))
@@ -160,11 +175,12 @@ pub fn read_session(path: &Path) -> Result<ChatSession> {
 
     Ok(ChatSession {
         summary: SessionSummary {
-            id,
+            agent,
+            id: identity.id(path),
             path: path.display().to_string(),
-            project_path,
+            started_at: identity.started_at(),
+            project_path: identity.project_path,
             title,
-            started_at,
             modified_at,
             message_count: messages.len(),
         },
@@ -172,13 +188,14 @@ pub fn read_session(path: &Path) -> Result<ChatSession> {
     })
 }
 
-fn read_session_summary(path: &Path, metadata: &fs::Metadata) -> Result<SessionSummary> {
+fn read_session_summary(
+    path: &Path,
+    metadata: &fs::Metadata,
+    agent: AgentName,
+) -> Result<SessionSummary> {
     let file =
         File::open(path).with_context(|| format!("could not open session {}", path.display()))?;
-    let mut metadata_id = None;
-    let mut project_path = String::new();
-    let mut metadata_timestamp = None;
-    let mut first_timestamp = None;
+    let mut identity = SessionIdentity::default();
     let mut response_count = 0;
     let mut response_title = None;
     let mut event_count = 0;
@@ -188,21 +205,12 @@ fn read_session_summary(path: &Path, metadata: &fs::Metadata) -> Result<SessionS
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        first_timestamp = first_timestamp.or_else(|| timestamp(Some(&record)));
-        if record.get("type").and_then(Value::as_str) == Some("session_meta") {
-            metadata_id = record
-                .pointer("/payload/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or(metadata_id);
-            project_path = record
-                .pointer("/payload/cwd")
-                .and_then(Value::as_str)
-                .unwrap_or(&project_path)
-                .to_owned();
-            metadata_timestamp = timestamp(Some(&record)).or(metadata_timestamp);
-        }
-        if let Some(message) = response_item_message(&record) {
+        identity.observe(&record);
+        let message = match agent {
+            AgentName::Codex => response_item_message(&record),
+            AgentName::Claude => claude_message(&record),
+        };
+        if let Some(message) = message {
             response_count += 1;
             remember_title(&mut response_title, &message);
         }
@@ -217,17 +225,79 @@ fn read_session_summary(path: &Path, metadata: &fs::Metadata) -> Result<SessionS
     } else {
         (event_count, event_title)
     };
-    let id = metadata_id
-        .or_else(|| path.file_stem()?.to_str().map(str::to_owned))
-        .unwrap_or_else(|| path.display().to_string());
     Ok(SessionSummary {
-        id,
+        agent,
+        id: identity.id(path),
         path: path.display().to_string(),
-        project_path,
+        started_at: identity.started_at(),
+        project_path: identity.project_path,
         title: title.unwrap_or_else(|| "Untitled session".to_owned()),
-        started_at: metadata_timestamp.or(first_timestamp),
         modified_at: metadata.modified().ok().map(system_time_text),
         message_count,
+    })
+}
+
+#[derive(Default)]
+struct SessionIdentity {
+    codex_metadata: bool,
+    id: Option<String>,
+    project_path: String,
+    metadata_timestamp: Option<String>,
+    first_timestamp: Option<String>,
+}
+
+impl SessionIdentity {
+    fn observe(&mut self, record: &Value) {
+        self.first_timestamp = self
+            .first_timestamp
+            .take()
+            .or_else(|| timestamp(Some(record)));
+        let (id, cwd) = if record.get("type").and_then(Value::as_str) == Some("session_meta") {
+            self.codex_metadata = true;
+            self.metadata_timestamp = timestamp(Some(record)).or(self.metadata_timestamp.take());
+            (
+                record.pointer("/payload/id"),
+                record.pointer("/payload/cwd"),
+            )
+        } else if !self.codex_metadata && record.get("sessionId").is_some() {
+            (record.get("sessionId"), record.get("cwd"))
+        } else {
+            return;
+        };
+        if self.id.is_none() {
+            self.id = id.and_then(Value::as_str).map(str::to_owned);
+        }
+        if self.project_path.is_empty() {
+            self.project_path = cwd.and_then(Value::as_str).unwrap_or_default().to_owned();
+        }
+    }
+
+    fn id(&self, path: &Path) -> String {
+        self.id
+            .clone()
+            .or_else(|| path.file_stem()?.to_str().map(str::to_owned))
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
+    fn started_at(&self) -> Option<String> {
+        self.metadata_timestamp
+            .clone()
+            .or_else(|| self.first_timestamp.clone())
+    }
+}
+
+fn claude_message(record: &Value) -> Option<ChatMessage> {
+    let role = record.get("type")?.as_str()?;
+    if !matches!(role, "user" | "assistant")
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let content = content_text(record.pointer("/message/content")?);
+    (!content.trim().is_empty()).then(|| ChatMessage {
+        role: role.to_owned(),
+        content,
+        timestamp: timestamp(Some(record)),
     })
 }
 
@@ -249,7 +319,7 @@ pub fn validated_session_path(sessions_root: &Path, requested: &Path) -> Result<
     if !path.starts_with(&root)
         || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
     {
-        bail!("session path is outside the Codex sessions directory");
+        bail!("session path is outside the agent sessions directory");
     }
     Ok(path)
 }
@@ -422,7 +492,8 @@ mod tests {
         fs::write(&path, content).unwrap();
 
         let full = read_session(&path).unwrap().summary;
-        let streamed = read_session_summary(&path, &fs::metadata(&path).unwrap()).unwrap();
+        let streamed =
+            read_session_summary(&path, &fs::metadata(&path).unwrap(), AgentName::Codex).unwrap();
         assert_eq!(streamed.id, full.id);
         assert_eq!(streamed.project_path, full.project_path);
         assert_eq!(streamed.title, full.title);

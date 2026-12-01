@@ -14,7 +14,7 @@ URL = os.environ["AGENTSYNC_TEST_MYSQL_URL"]
 def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sql-server-") as directory:
         home, project, skill, session = fixture(directory)
-        env = {**os.environ, "CODEX_HOME": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)

@@ -2,7 +2,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as M};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 pub const ACCENT: Color = Color::Rgb(96, 215, 174);
-pub const BG: Color = Color::Rgb(18, 23, 32);
 pub const MUTED: Color = Color::Rgb(140, 155, 175);
 pub fn panel(title: impl Into<String>, active: bool) -> Block<'static> {
     Block::bordered()
@@ -15,7 +14,7 @@ pub fn panel(title: impl Into<String>, active: bool) -> Block<'static> {
 }
 pub fn text(value: &str) -> TextArea<'static> {
     let mut field = TextArea::from(value.split('\n').map(str::to_owned).collect::<Vec<_>>());
-    field.set_style(Style::default().fg(Color::White).bg(BG));
+    field.set_style(Style::default());
     field.set_cursor_line_style(Style::default());
     field.set_selection_style(Style::default().bg(Color::Rgb(40, 87, 78)));
     field
@@ -24,14 +23,13 @@ pub fn value(field: &TextArea<'_>) -> String {
     field.lines().join("\n")
 }
 pub fn selected() -> Style {
-    Style::default().fg(BG).bg(ACCENT).bold()
+    Style::default().fg(Color::Black).bg(ACCENT).bold()
 }
 pub fn button(frame: &mut Frame, label: &str, rect: Rect, active: bool) {
     frame.render_widget(
         Paragraph::new(label)
             .alignment(Alignment::Center)
-            .block(panel("", active))
-            .style(Style::default().bg(BG)),
+            .block(panel("", active)),
         rect,
     );
 }
@@ -103,10 +101,4 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         w,
         h,
     )
-}
-pub fn background(frame: &mut Frame) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(BG).fg(Color::White)),
-        frame.area(),
-    );
 }

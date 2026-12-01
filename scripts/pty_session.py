@@ -30,7 +30,10 @@ class TuiSession:
             self.process = subprocess.Popen(
                 [str(Path(binary).resolve()), *map(str, args)],
                 stdin=slave, stdout=slave, stderr=slave,
-                env={**os.environ, "TERM": "xterm-256color", **(env or {}),
+                env={**os.environ, "TERM": "xterm-256color",
+                     "AGENTSYNC_BACKGROUND": "off",
+                     "CLAUDE_CONFIG_DIR": str(self.config_dir / "claude"),
+                     **(env or {}),
                      "XDG_CONFIG_HOME": str(self.config_dir)},
                 start_new_session=True, cwd=cwd,
             )

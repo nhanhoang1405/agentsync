@@ -1,9 +1,10 @@
 //! AgentSync terminal application, persistence, and agent integrations.
 //!
 //! Agent-specific filesystem knowledge stays behind
-//! [`agent::AgentAdapter`], so future Claude support does not leak into the UI.
+//! [`agent::AgentAdapter`].
 
 pub mod agent;
+pub mod background;
 pub mod config;
 pub mod db;
 pub mod history;
