@@ -412,6 +412,12 @@ mod transaction_tests {
         removal_contract(&std::env::var("AGENTSYNC_TEST_DATABASE_URL")?)
     }
 
+    #[test]
+    #[ignore = "requires a disposable empty MySQL/MariaDB database in AGENTSYNC_TEST_MYSQL_URL"]
+    fn mysql_removal_contract() -> Result<()> {
+        removal_contract(&std::env::var("AGENTSYNC_TEST_MYSQL_URL")?)
+    }
+
     fn removal_contract(url: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Database::connect(url, None)?;

@@ -318,8 +318,9 @@ impl PortableDatabase {
         })
     }
     pub fn command(&mut self, sql: &str) -> Result<()> {
+        // Transaction control must use the text protocol: MySQL cannot prepare it.
         self.runtime
-            .block_on(sqlx::query(sql).execute(&mut self.connection))?;
+            .block_on(sqlx::raw_sql(sql).execute(&mut self.connection))?;
         Ok(())
     }
     pub fn write_batch(
