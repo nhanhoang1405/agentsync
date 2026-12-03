@@ -24,3 +24,25 @@ CREATE TABLE IF NOT EXISTS agentsync_resources (
 );
 CREATE INDEX IF NOT EXISTS agentsync_resources_discovery_idx ON agentsync_resources (agent,visibility,kind,scope,updated_at);
 CREATE INDEX IF NOT EXISTS agentsync_resources_project_idx ON agentsync_resources (agent,project_key,author_email);
+
+CREATE TABLE IF NOT EXISTS agentsync_session_projects (
+    author_email VARCHAR(255) NOT NULL,
+    project_key VARCHAR(160) NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY(author_email,project_key)
+);
+
+CREATE TABLE IF NOT EXISTS agentsync_public_projects (
+    author_email VARCHAR(255) NOT NULL,
+    project_key VARCHAR(160) NOT NULL,
+    PRIMARY KEY(author_email,project_key)
+);
+
+CREATE TABLE IF NOT EXISTS agentsync_removed_resources (
+    author_email VARCHAR(255) NOT NULL,
+    kind VARCHAR(32) NOT NULL,
+    project_key VARCHAR(160) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    removed_at BIGINT NOT NULL,
+    PRIMARY KEY(author_email,kind,project_key,name)
+);

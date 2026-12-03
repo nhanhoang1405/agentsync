@@ -11,12 +11,24 @@ All notable changes to AgentSync are documented in this file.
 - SQLite, MySQL/MariaDB and libSQL/Turso backends alongside Postgres.
 - Turso authentication through `TURSO_AUTH_TOKEN` or the connection URL.
 - Cargo installation from GitHub source, replacing GUI installers and release downloads.
+- F2 Config dialog to change, reveal, or clear the saved database connection.
+- TLS CA certificate prompt when a PostgreSQL or MySQL/MariaDB server certificate is untrusted or the saved CA file is missing.
+- Claude Code session sync includes subagent transcripts and tool results, and restores sessions into the local checkout's Claude project folder on other devices.
+- Claude session titles (custom and generated).
+- Delete in the remote trees removes your own skill or project sessions from the archive. Removals are recorded so other devices do not upload unchanged local copies again.
 
 ### Changed
+
+- Claude Code's managed `synced` and `.system` skill folders are no longer synced.
 
 - Replaced the Tauri/web GUI with a Rust terminal interface and URL-only connection setup.
 - Preserved Postgres skill-version archives when synchronizing partial skill changes.
 - Limited legacy skill snapshot seeding to newly inserted versions so repeated schema initialization preserves history.
+
+### Removed
+
+- Codex support. AgentSync now reads and syncs only Claude Code skills (`~/.claude/skills`, `.claude/skills`) and sessions. Codex sessions already in an archive stay there but are no longer listed, downloaded or counted. Archived skills keep their original namespace, so they still sync into Claude Code.
+- Codex MCP tool and `AGENTS.md` instruction resource types.
 
 ## Earlier desktop development
 

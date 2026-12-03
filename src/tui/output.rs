@@ -23,6 +23,13 @@ impl Output {
             pane.set_placeholder_text("Select a skill or conversation.");
         }
     }
+    pub fn matches_body(&self, body: &str) -> bool {
+        self.panes[0]
+            .lines()
+            .iter()
+            .map(String::as_str)
+            .eq(body.split('\n'))
+    }
     pub fn copy(&self, tab: usize) -> String {
         copied(&self.panes[tab])
     }

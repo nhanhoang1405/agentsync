@@ -1,10 +1,10 @@
 # AgentSync
 
-A Rust terminal app for browsing and synchronizing Codex and Claude Code skills and conversation history. Navigate with arrows, Tab, Enter, and the mouse. AgentSync uses your terminal's colors and works with PostgreSQL, SQLite, MySQL, MariaDB, and libSQL/Turso.
+A Rust terminal app for browsing and synchronizing Claude Code skills and conversation history. Navigate with arrows, Tab, Enter, and the mouse. AgentSync uses your terminal's colors and works with PostgreSQL, SQLite, MySQL, MariaDB, and libSQL/Turso.
 
 ## Run
 
-Requires Rust 1.88 or newer, a C compiler for bundled SQLite, and a terminal of at least **72 × 26** characters. A larger terminal gives the file and conversation reader more room.
+Requires Rust 1.88 or newer, a C compiler for bundled SQLite, and a terminal of at least **72 × 26** characters. A larger terminal gives the skill reader and session lists more room.
 
 ```sh
 cargo run --release --locked
@@ -31,6 +31,8 @@ Start without a database to browse local skills and conversations. To try sync w
 ## Connect
 
 Select **Remote skills** or initiate a sync, push, or pull. Enter a SQL connection URL in the dialog. AgentSync checks the connection, creates or upgrades the archive schema, and saves the URL under the platform config directory (normally `~/.config/agentsync/config.toml` on Linux, respecting `XDG_CONFIG_HOME`). The saved file can contain credentials and uses mode `0600` on Unix. Percent-encode special characters in URL credentials.
+
+Press **F2** or click **F2 Config** to change the connection later. The dialog starts with the active URL masked; Ctrl+R shows or hides it. Saving a different URL validates it, migrates the new archive, saves it, and reloads the remote panes. Clearing the field and saving removes the saved URL and stops the background worker. `AGENTSYNC_DATABASE_URL` and `--database-url` still take precedence over the saved file at the next launch.
 
 | Backend | URL example |
 | --- | --- |
@@ -61,31 +63,36 @@ The TUI accepts the same URL. The environment token stays out of the saved file.
 
 PostgreSQL and MySQL/MariaDB derive your archive identity from the authenticated database login and reuse an existing matching author where possible. Devices using the same login share resources. SQLite uses `sqlite@local`, and libSQL uses `libsql@remote` within the archive. Database or filesystem credentials control access to the archive itself.
 
-PostgreSQL uses the operating system's TLS trust. MySQL/MariaDB verifies certificates and hostnames using bundled public certificate roots. Use `ssl-ca` for a private CA or `?ssl-mode=DISABLED` for an explicitly configured plaintext development server. Legacy saved CA paths also work.
+PostgreSQL uses the operating system's TLS trust. MySQL/MariaDB verifies certificates and hostnames using bundled public certificate roots. Use `?ssl-mode=DISABLED` only for an explicitly configured plaintext development server.
 
-## Browse skills and conversations
+If a PostgreSQL or MySQL/MariaDB server's certificate is not trusted, the TUI asks for the path to a PEM CA certificate (`~` is allowed), retries the connection, and saves the canonical path as `tls_ca_cert` in `config.toml`. It asks again at startup or on the next connection if that file is moved. F2 shows the saved CA, and a new URL keeps it. Without the TUI, set `AGENTSYNC_TLS_CA_CERT=/path/to/ca.pem`; it overrides the saved path and also applies with `--database-url`. libSQL/Turso uses its own TLS roots and does not prompt.
+
+## Browse skills and projects
 
 | Control | Action |
 | --- | --- |
-| Alt+1 / Alt+2 / Alt+3 | Local skills / remote skills / project history |
-| Tab / Shift+Tab | Switch browser and reader or cycle dialog controls |
+| Alt+1 / Alt+2 | Skills / history |
+| Tab / Shift+Tab | Cycle the visible panes or dialog controls |
 | Arrows / Enter / Esc | Navigate, open, go back, or dismiss a dialog |
-| F5 | Sync all, or sync history for the selected project |
+| F2 | Change or clear the database connection |
+| F5 | Sync all skills and sessions |
 | Ctrl+S | Sync all from any workbench tab |
 | F6 / F7 | Push local skill / pull remote skill |
-| F8 | Toggle push visibility (private by default) |
+| F8 | Toggle visibility of the selected History project (private by default) |
+| Delete | Remove your selected remote skill or remote project from the archive, after confirmation |
 | F3 / `/` | Refresh / filter by name, scope, or author |
 | Ctrl+A / Shift+arrows / Ctrl+C | Select all / select text / copy |
 | Ctrl+V / Ctrl+Z / Ctrl+Y | Paste / undo / redo in editable fields |
 | F1 | Help |
+| Esc during sync | Cancel and roll back the current sync |
 | Ctrl+Q | Quit the TUI after its current operation |
 
-Enter or Right expands skill folders. Selecting a file loads that file in the plain-text reader. F6 and F7 synchronize the entire skill. History lists Codex and Claude Code conversations together and labels their source. **Archived sessions** contains transcripts whose checkout is unavailable or unknown.
+The Skills tab stacks the local and remote trees beside one reader. Each tree scrolls independently. Hidden files and metadata files stay out of the browser and still sync. Enter or Right expands skill folders. Selecting a file loads that file in the plain-text reader. F6 and F7 synchronize the entire skill. History lists local projects on the left and remote projects on the right. Each project occupies one line with its Claude Code session count. F8 shares or hides the project name and count with other authors in the same database. Transcripts stay private and continue to sync. Delete removes your own selected remote skill (all files and saved versions) or remote project (its sessions, including their copies in the global archive) from the database after a confirmation. Local copies are kept. Sync does not upload them again until one of their files changes after the removal, or until the skill or session reaches the archive again from an explicit push or another device's newer edit. Both tabs retain their last results in memory while refreshing.
 
 ### Mouse
 
 - Click tabs and toolbar buttons to switch views and run actions.
-- Click a folder to toggle it or a file to read it. Click a project or conversation to select it, then click again to open it.
+- Click a folder to toggle it or a file to read it. Click a project to select it.
 - Click or drag in the reader to position the cursor or select text. Scroll the panel under the pointer. Shift+wheel scrolls horizontally.
 
 ## Copy and paste
@@ -98,18 +105,20 @@ Ctrl+V reads the desktop clipboard when available and falls back to the internal
 
 `agentsync sync-all` synchronizes your own skills and histories in both directions. It uses the same connection as the TUI, prints upload, download, metadata, unchanged, and conflict counts, and exits nonzero on failure. The TUI runs sync operations in the background while you browse.
 
-| Scope | Resource | Codex | Claude Code |
-| --- | --- | --- | --- |
-| Global | Skills | `$CODEX_HOME/skills` (excluding `.system`) | `$CLAUDE_CONFIG_DIR/skills` |
-| Global | History | `$CODEX_HOME/history.jsonl`, `$CODEX_HOME/sessions/**/*.jsonl` | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` |
-| Project | Skills | `.agents/skills` and `.codex/skills` | `.claude/skills` |
-| Project | History | Sessions recorded under the project | Sessions recorded under the project |
+| Scope | Skills | History |
+| --- | --- | --- |
+| Global | `$CLAUDE_CONFIG_DIR/skills` (excluding Claude-managed `.system` and `synced`) | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` and each session's `subagents/` and `tool-results/` files |
+| Project | `.claude/skills` | Sessions recorded under the project |
 
-`CODEX_HOME` defaults to `~/.codex` and `CLAUDE_CONFIG_DIR` defaults to `~/.claude`. Skill files share one SQL archive and are mirrored to the detected agent installations. Agent-specific tools or references inside a skill still need to be available in the app that runs it.
+`CLAUDE_CONFIG_DIR` defaults to `~/.claude`.
 
-Projects come from Codex configuration, both agents' recorded working directories, and the current directory. The Git remote identifies matching checkouts across devices, with a directory-name fallback. Each transcript keeps its original JSONL format and can be read in AgentSync alongside the other app's transcripts. Native resume depends on the originating app and its working-directory rules. Claude chat history outside Claude Code is outside these local paths.
+Projects come from the working directories recorded in Claude Code transcripts and the current directory. The Git remote identifies matching checkouts across devices, with a directory-name fallback. Each transcript keeps its original JSONL format.
 
-Missing files copy in either direction. When contents differ, the newest modification time wins, with the remote copy winning ties. Existing skill visibility is kept. New skills default to private and history is always private. Deletes are local. Individual pull prompts before overwriting conflicting local skill files. Paths, symlinks, and SHA-256 hashes are checked during restore. An interrupted sync may leave earlier changes committed. Run sync again to finish.
+Archives created by earlier versions may also hold Codex skills and transcripts. Skills stay in their original archive namespace, so they still sync and install into Claude Code. Codex transcripts are kept in the database but are no longer listed, downloaded, or counted.
+
+Claude Code lists sessions by the folder under `projects/` named after the working directory, so a checkout at a different path on another device would not see them. When that folder does not exist locally, AgentSync restores the project's Claude transcripts, subagent transcripts, and tool results into this checkout's folder so `claude --resume` finds them. Matching uses the session file name, so the restored copy is not uploaded again. Sessions for projects without a local checkout keep their original folder. Paths written inside a transcript are not rewritten. Claude chat history outside Claude Code is outside these local paths.
+
+Missing files copy in either direction. When contents differ, the newest modification time wins, with the remote copy winning ties. Existing skill visibility is kept. New skills default to private and history is always private. Deleting a local file does not delete it remotely; use Delete in the remote tree for that. Individual pull prompts before overwriting conflicting local skill files. Paths, symlinks, and SHA-256 hashes are checked during restore. Cancel rolls back the active SQL transaction and restores changed local files. A cancellation during a database request takes effect when the request returns. Once commit starts, the operation finishes.
 
 ### Background sync
 
@@ -159,7 +168,7 @@ AGENTSYNC_TEST_LIBSQL_URL='http://127.0.0.1:8081' python3 scripts/libsql_smoke.p
 
 - `src/main.rs` handles command-line dispatch and `src/background.rs` runs scheduled sync.
 - `src/tui/` handles terminal setup, workbench navigation, dialogs, and clipboard.
-- `src/agent/` handles Codex and Claude Code file layout and resource I/O.
-- `src/history.rs` reads both JSONL transcript formats.
+- `src/agent/` handles Claude Code file layout and resource I/O.
+- `src/history.rs` reads Claude Code JSONL transcripts.
 - `src/service.rs` implements sync, archive visibility, and shared project browsing.
 - `src/db/` and `migrations/` implement storage for each database.

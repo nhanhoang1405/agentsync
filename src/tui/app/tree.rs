@@ -29,7 +29,7 @@ impl Item {
         match self {
             Self::Local(s) => s.id.clone(),
             Self::Remote(s) => s.id.clone(),
-            _ => self.label(),
+            Self::Project(p) => format!("{}:{}", p.shared_by.as_deref().unwrap_or(""), p.key),
         }
     }
 }
@@ -115,7 +115,10 @@ pub(super) fn rows(items: &[Item], expanded: &HashSet<String>, filter: &str) -> 
         let label = item.label();
         let matches = label.to_lowercase().contains(&query);
         let files = item.files();
+        let key = item.tree_key();
+        let open = files.is_some() && (!query.is_empty() || expanded.contains(&key));
         let matching_files = files
+            .filter(|_| open)
             .map(|files| {
                 files
                     .iter()
@@ -127,9 +130,7 @@ pub(super) fn rows(items: &[Item], expanded: &HashSet<String>, filter: &str) -> 
         if !matches && matching_files.is_empty() {
             continue;
         }
-        let key = item.tree_key();
         let branch = files.is_some();
-        let open = branch && (!query.is_empty() || expanded.contains(&key));
         rows.push(Row {
             item: item_index,
             node: Node::Item,

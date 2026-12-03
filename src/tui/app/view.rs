@@ -14,115 +14,138 @@ impl App {
             return;
         }
         let rows = Layout::vertical([
-            Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(2),
             Constraint::Length(1),
+            Constraint::Length(3),
         ])
         .split(frame.area());
-        let toolbar = Layout::horizontal([
-            Constraint::Min(10),
-            Constraint::Length(11),
-            Constraint::Length(11),
-            Constraint::Length(11),
-            Constraint::Length(11),
+        let tabs = Layout::horizontal([
+            Constraint::Length(19),
+            Constraint::Length(20),
+            Constraint::Min(0),
         ])
         .split(rows[0]);
-        frame.render_widget(
-            Paragraph::new("AgentSync")
-                .style(Style::default().fg(ui::ACCENT).bold())
-                .block(Block::default().padding(Padding::top(1))),
-            toolbar[0],
-        );
-        for (i, label) in ["F5 Sync", "F6 Push", "F7 Pull", "F1 Help"]
-            .iter()
-            .enumerate()
-        {
-            ui::button(frame, label, toolbar[i + 1], false);
-            self.geometry.buttons.push(toolbar[i + 1]);
-        }
-        let tabs = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(rows[1]);
-        for (i, label) in ["Alt+1 Local skills", "Alt+2 Remote skills", "Alt+3 History"]
-            .iter()
-            .enumerate()
-        {
+        for (i, label) in [" Alt+1 Skills", " Alt+2 History"].iter().enumerate() {
             frame.render_widget(
-                Paragraph::new(*label).style(if i == self.tab {
+                Paragraph::new(*label).style(if self.tab / 2 == i {
                     ui::selected()
                 } else {
-                    Style::default().fg(ui::MUTED)
+                    Style::default()
                 }),
                 tabs[i],
             );
             self.geometry.tabs.push(tabs[i]);
         }
         let panels = Layout::horizontal([
-            Constraint::Length((frame.area().width / 3).clamp(24, 48)),
+            Constraint::Percentage(if self.tab < 2 { 40 } else { 50 }),
             Constraint::Min(1),
         ])
-        .split(rows[2]);
-        self.geometry.browser = panels[0];
-        self.geometry.output = panels[1];
-        let labels = self
-            .visible()
-            .into_iter()
-            .map(|row| ListItem::new(row.label))
-            .collect::<Vec<_>>();
-        let title = if let Some(p) = &self.project {
-            format!("Chats: {}", p.name)
-        } else if self.filter.is_empty() {
-            "Browse".into()
+        .split(rows[1]);
+        if self.tab < 2 {
+            let boxes =
+                Layout::vertical([Constraint::Percentage(50), Constraint::Min(1)]).split(panels[0]);
+            self.geometry.browsers[0] = boxes[0];
+            self.geometry.browsers[1] = boxes[1];
+            self.geometry.output = panels[1];
         } else {
-            format!("Filter: {}", self.filter)
-        };
-        frame.render_stateful_widget(
-            List::new(labels)
-                .block(ui::panel(
-                    title,
-                    !self.focus_output && self.dialog.is_none(),
-                ))
-                .highlight_style(ui::selected()),
-            panels[0],
-            &mut self.selection,
+            self.geometry.browsers[2] = panels[0];
+            self.geometry.browsers[3] = panels[1];
+        }
+        self.geometry.browser = self.geometry.browsers[self.tab];
+        for pane in (self.tab & !1)..=(self.tab | 1) {
+            let active = pane == self.tab;
+            let browser = &mut self.browsers[pane];
+            let (items, expanded, filter, state) = (
+                &browser.items,
+                &browser.expanded,
+                &browser.filter,
+                &mut browser.selection,
+            );
+            let mut title = [
+                "Local skills",
+                "Remote skills",
+                "Local projects",
+                "Remote projects",
+            ][pane]
+                .to_string();
+            if !filter.is_empty() {
+                title = format!("Filter: {filter}");
+            }
+            if self.refreshes[pane].is_some() {
+                title.push_str(" · refreshing");
+            }
+            if pane % 2 == 1 && self.config.is_none() {
+                title.push_str(" · connect");
+            }
+            let labels = tree::rows(items, expanded, filter)
+                .into_iter()
+                .map(|r| ListItem::new(r.label));
+            frame.render_stateful_widget(
+                List::new(labels)
+                    .block(ui::panel(title, active && !self.focus_output))
+                    .highlight_style(if active {
+                        ui::selected()
+                    } else {
+                        Style::default()
+                    }),
+                self.geometry.browsers[pane],
+                state,
+            );
+        }
+        if self.tab < 2 {
+            let reader_title = self
+                .selected_row()
+                .and_then(|row| match row.node {
+                    tree::Node::File(index) => Some(
+                        self.browsers[self.tab].items[row.item].files().unwrap()[index]
+                            .title
+                            .clone(),
+                    ),
+                    _ => None,
+                })
+                .map_or_else(|| "Plain text".into(), |file| format!("File: {file}"));
+            self.output.draw(
+                frame,
+                0,
+                panels[1],
+                &reader_title,
+                self.focus_output && self.dialog.is_none(),
+            );
+        }
+        frame.render_widget(Paragraph::new(self.status.as_str()), rows[2]);
+        let mut labels = vec![
+            "F5 Sync",
+            "F6 Push",
+            "F7 Pull",
+            "F2 Config",
+            "F1 Help",
+            "^Q Quit",
+        ];
+        if self.cancellation.is_some() {
+            labels.push("Esc Cancel");
+        }
+        let mut widths = vec![Constraint::Min(0)];
+        widths.extend(
+            labels
+                .iter()
+                .map(|label| Constraint::Length(label.len() as u16 + 2)),
         );
-        let reader_title = self
-            .selected_row()
-            .and_then(|row| match row.node {
-                tree::Node::File(index) => {
-                    Some(self.items[row.item].files().unwrap()[index].title.clone())
-                }
-                _ => None,
-            })
-            .map_or_else(|| "Plain text".into(), |file| format!("File: {file}"));
-        self.output.draw(
-            frame,
-            0,
-            panels[1],
-            &reader_title,
-            self.focus_output && self.dialog.is_none(),
-        );
+        let toolbar = Layout::horizontal(widths).split(rows[3]);
+        let count = toolbar[0].inner(Margin::new(0, 1));
+        let items = self.visible().len();
         frame.render_widget(
             Paragraph::new(format!(
-                "{}{}\nPush visibility: {} (F8)",
-                if self.busy { "Running | " } else { "" },
-                self.status,
-                self.visibility
-            ))
-            .style(Style::default().fg(if self.status.starts_with("Error:") {
-                Color::LightRed
-            } else {
-                ui::MUTED
-            })),
-            rows[3],
+                "{} {}",
+                items,
+                if items == 1 { "item" } else { "items" }
+            )),
+            count,
         );
-        frame.render_widget(
-            Paragraph::new(
-                "Tab focus | Enter open | / filter | F3 refresh | ^S sync all | ^Q quit",
-            )
-            .style(Style::default().fg(ui::MUTED)),
-            rows[4],
-        );
+        for (i, label) in labels.iter().enumerate() {
+            ui::button(frame, label, toolbar[i + 1], false);
+            self.geometry.buttons.push(toolbar[i + 1]);
+        }
         if self.dialog.is_some() {
             self.draw_dialog(frame);
         }
@@ -130,7 +153,7 @@ impl App {
     fn draw_dialog(&mut self, frame: &mut Frame) {
         let area = ui::centered(frame.area(), 68, 22);
         frame.render_widget(Clear, area);
-        frame.render_widget(ui::panel("AgentSync", true), area);
+        frame.render_widget(ui::panel("", true), area);
         let inner = area.inner(Margin::new(2, 1));
         let rows = Layout::vertical([
             Constraint::Min(4),
@@ -139,24 +162,69 @@ impl App {
             Constraint::Length(3),
         ])
         .split(inner);
+        let current = self.config.as_ref().map(|config| {
+            format!(
+                "Current: {}{}\nEdit or replace the URL; clear it to disconnect.",
+                crate::config::redact_database_url(&config.database_url),
+                config
+                    .tls_ca_cert
+                    .as_ref()
+                    .map(|path| format!("\nCA certificate: {}", path.display()))
+                    .unwrap_or_default()
+            )
+        });
+        let connection = format!(
+            "SQL connection URL\nPostgres, SQLite, MySQL/MariaDB, libSQL/Turso.\n{}\nSaved in config.toml (0600 on Unix); server TLS is verified.\nCtrl+R show/hide | Ctrl+V paste | Ctrl+A select | Ctrl+Z/Y undo",
+            current
+                .as_deref()
+                .unwrap_or("Turso token: TURSO_AUTH_TOKEN or ?authToken=... in URL.")
+        );
+        let certificate;
         let (description, editable, apply) = match &self.dialog {
             Some(Dialog::Connection) => (
-                "SQL connection URL\nPostgres, SQLite, MySQL/MariaDB, libSQL/Turso.\nTurso token: TURSO_AUTH_TOKEN or ?authToken=... in URL.
-Saved in config.toml (0600 on Unix); server TLS is verified.\nCtrl+V paste | Ctrl+A select | Ctrl+Z/Y undo/redo",
+                connection.as_str(),
                 true,
-                "Connect",
+                if self.config.is_some() {
+                    "Save"
+                } else {
+                    "Connect"
+                },
             ),
+            Some(Dialog::Certificate(config)) => {
+                certificate = format!(
+                    "TLS CA certificate required\nServer: {}\nIts certificate is not trusted by this system.\nEnter the path to the PEM CA certificate (~ allowed).\nIt is saved with the URL in config.toml.",
+                    crate::config::redact_database_url(&config.database_url)
+                );
+                (certificate.as_str(), true, "Connect")
+            }
             Some(Dialog::Filter) => (
                 "Filter the browser by skill name, scope, or author.\nClear the field to show every item.",
                 true,
                 "Apply",
             ),
+            Some(Dialog::Remove(action)) => {
+                let text = match action {
+                    Action::RemoveSkill(skill) => format!(
+                        "Remove skill {} [{}] from the archive?\nAll {} files and saved versions are deleted from the database. Local copies stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps it.",
+                        skill.name,
+                        skill.scope,
+                        skill.files.len()
+                    ),
+                    Action::RemoveProject(project) => format!(
+                        "Remove project {} and its {} sessions from the archive?\nTranscripts are deleted from the database. Local transcripts stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        project.name, project.sessions
+                    ),
+                    _ => String::new(),
+                };
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), rows[0]);
+                ("", false, "Remove")
+            }
             Some(Dialog::Overwrite(request)) => {
-                frame.render_widget(Paragraph::new(format!("Replace differing local files for skill {}?\nSome nonconflicting files may already have been pulled.\nEnter confirms; Esc keeps remaining local files.", request.skill_name.as_deref().unwrap_or("selected"))).wrap(Wrap { trim: false }), rows[0]);
+                frame.render_widget(Paragraph::new(format!("Replace differing local files for skill {}?\nEnter pulls this skill. Esc keeps the local files.", request.skill_name.as_deref().unwrap_or("selected"))).wrap(Wrap { trim: false }), rows[0]);
                 ("", false, "Overwrite")
             }
             _ => (
-                "Alt+1 Local skills | Alt+2 Remote skills | Alt+3 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all, or selected project history\nF6: push selected skill | F7: pull selected skill\nF8: change push visibility (default private)\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
+                "Alt+1 Skills | Alt+2 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push skill | F7: pull skill | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
                 false,
                 "Close",
             ),

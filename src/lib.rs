@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod history;
 pub mod model;
+pub mod operation;
 pub mod project;
 pub mod service;
 pub mod tui;

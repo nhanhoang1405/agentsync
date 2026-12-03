@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Browse and synchronize Codex and Claude Code skills and histories"
+    about = "Browse and synchronize Claude Code skills and histories"
 )]
 struct Args {
     /// SQL connection URL (or use the saved connection)
@@ -32,7 +32,9 @@ enum Command {
 fn run() -> Result<()> {
     let args = Args::parse();
     let config = || match &args.database_url {
-        Some(url) => Ok(Some(Config::from_url(url.clone()))),
+        Some(url) => Ok(Some(
+            Config::from_url(url.clone()).with_environment_certificate(),
+        )),
         None => Config::load_optional(),
     };
     match args.command {

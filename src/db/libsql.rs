@@ -1,7 +1,7 @@
 //! Remote libSQL/Turso storage using the official HTTP client and SQLite schema.
 use super::{ListFilter, url::libsql_connection};
 use crate::model::{
-    AgentName, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
     SyncContext, Visibility, parse_kind, parse_visibility, sha256, validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,8 @@ use libsql::params::IntoParams;
 use libsql::{Connection, Row, Value, params};
 use std::{
     future::Future,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::{Builder, Runtime};
 
@@ -17,11 +18,21 @@ pub(super) struct LibsqlDatabase {
     connection: Connection,
     _database: libsql::Database,
     runtime: Runtime,
+    stream: Arc<tokio::sync::Mutex<StreamState>>,
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct StreamState {
+    last_request: Instant,
+    failure: Option<String>,
 }
 impl LibsqlDatabase {
     pub fn connect(url: &str) -> Result<Self> {
         let (url, token) = libsql_connection(url)?;
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
         let database = runtime
             .block_on(libsql::Builder::new_remote(url, token).build())
             .context("could not initialize the libSQL client")?;
@@ -32,17 +43,34 @@ impl LibsqlDatabase {
             connection,
             _database: database,
             runtime,
+            stream: Arc::new(tokio::sync::Mutex::new(StreamState {
+                last_request: Instant::now(),
+                failure: None,
+            })),
+            heartbeat: None,
         };
         db.ping().context("could not connect to Turso/libSQL; check the URL and set TURSO_AUTH_TOKEN or add ?authToken=... to the URL if authentication is required")?;
         Ok(db)
     }
     fn run<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-        self.runtime.block_on(async {
+        self.with_stream(async {
             tokio::time::timeout(Duration::from_secs(30), operation)
                 .await
                 .context("libSQL operation timed out; remote changes may already have committed")?
         })
     }
+    fn with_stream<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
+        self.runtime.block_on(async {
+            let mut stream = self.stream.lock().await;
+            if let Some(error) = &stream.failure {
+                bail!("{error}");
+            }
+            let result = operation.await;
+            stream.last_request = Instant::now();
+            result
+        })
+    }
+
     pub fn migrate(&mut self) -> Result<()> {
         self.run(async {
             self.connection
@@ -102,17 +130,191 @@ impl LibsqlDatabase {
     pub fn push_with_visibility(
         &mut self,
         author: &str,
-        agent: AgentName,
+        agent: Archive,
+        context: &SyncContext,
+        resources: &[(&LocalResource, Visibility)],
+    ) -> Result<usize> {
+        self.begin_sync()?;
+        let result = self.write_batch(author, agent, context, resources);
+        if result.is_ok() {
+            self.command("COMMIT")?;
+        } else {
+            self.command("ROLLBACK")?;
+        }
+        result
+    }
+    pub fn begin_sync(&mut self) -> Result<()> {
+        self.command("BEGIN IMMEDIATE")?;
+        let connection = self.connection.clone();
+        let stream = self.stream.clone();
+        self.heartbeat = Some(self.runtime.spawn(async move {
+            loop {
+                let interval = Duration::from_secs(2);
+                tokio::time::sleep(interval).await;
+                let mut stream = stream.lock().await;
+                if stream.last_request.elapsed() < interval {
+                    continue;
+                }
+                let result = request(connection.execute("SELECT 1", ())).await;
+                if let Err(error) = result {
+                    stream.failure =
+                        Some(format!("libSQL transaction keepalive failed: {error:#}"));
+                    return;
+                }
+                if connection.is_autocommit() {
+                    stream.failure =
+                        Some("libSQL ended the transaction before sync finished".into());
+                    return;
+                }
+                stream.last_request = Instant::now();
+            }
+        }));
+        Ok(())
+    }
+    pub fn record_project(&mut self, author: &str, key: &str, name: &str) -> Result<()> {
+        self.run(async {self.connection.execute("INSERT INTO agentsync_session_projects(author_email,project_key,name) VALUES (?,?,?) ON CONFLICT(author_email,project_key) DO NOTHING",params![author,key,name]).await?; Ok(())})?;
+        Ok(())
+    }
+    pub fn projects(&mut self, viewer: &str) -> Result<Vec<super::ProjectRow>> {
+        self.with_stream(async {
+            rows(&self.connection, super::HISTORY_PROJECTS, [viewer])
+                .await?
+                .iter()
+                .map(|r| {
+                    Ok((
+                        text(r, 0)?,
+                        text(r, 1)?,
+                        text(r, 2)?,
+                        text(r, 3)?,
+                        integer(r, 4)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+    pub fn set_project_public(&mut self, author: &str, key: &str, public: bool) -> Result<()> {
+        let sql = if public {
+            "INSERT INTO agentsync_public_projects(author_email,project_key) VALUES (?,?) ON CONFLICT(author_email,project_key) DO NOTHING"
+        } else {
+            "DELETE FROM agentsync_public_projects WHERE author_email=? AND project_key=?"
+        };
+        self.run(async {
+            self.connection.execute(sql, params![author, key]).await?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn resource_paths(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<super::ResourceLocation>> {
+        self.with_stream(async {
+            rows(&self.connection, "SELECT scope,project_key,path FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?",
+                params![author, agent.as_str(), kind.as_str()]).await?
+                .iter()
+                .map(|row| Ok((scope(row, 0)?, text(row, 1)?, text(row, 2)?)))
+                .collect()
+        })
+    }
+    pub fn delete_resources(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+        rows: &[super::ResourceLocation],
+    ) -> Result<usize> {
+        self.with_stream(async {
+            let mut deleted = 0;
+            for (row_scope, key, path) in rows {
+                crate::operation::check()?;
+                deleted += request(self.connection.execute("DELETE FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=? AND scope=? AND project_key=? AND path=?",
+                    params![author, agent.as_str(), kind.as_str(), row_scope.as_str(), key.clone(), path.clone()])).await?;
+            }
+            Ok(usize::try_from(deleted)?)
+        })
+    }
+    pub fn delete_skill_versions(
+        &mut self,
+        _author: &str,
+        _agent: Archive,
+        _scope: Scope,
+        _key: &str,
+        _name: &str,
+    ) -> Result<()> {
+        // Skill snapshots are kept only by the Postgres schema.
+        Ok(())
+    }
+    pub fn forget_project(&mut self, author: &str, key: &str) -> Result<()> {
+        self.with_stream(async {
+            for table in ["agentsync_session_projects", "agentsync_public_projects"] {
+                request(self.connection.execute(
+                    &format!("DELETE FROM {table} WHERE author_email=? AND project_key=?"),
+                    params![author, key],
+                ))
+                .await?;
+            }
+            Ok(())
+        })
+    }
+    pub fn record_removals(
+        &mut self,
+        author: &str,
+        kind: ResourceKind,
+        names: &[(String, String)],
+        removed_at: i64,
+    ) -> Result<()> {
+        self.with_stream(async {
+            for (key, name) in names {
+                request(self.connection.execute(
+                    "INSERT INTO agentsync_removed_resources(author_email,kind,project_key,name,removed_at) VALUES (?,?,?,?,?) ON CONFLICT(author_email,kind,project_key,name) DO UPDATE SET removed_at=excluded.removed_at",
+                    params![author, kind.as_str(), key.clone(), name.clone(), removed_at],
+                ))
+                .await?;
+            }
+            Ok(())
+        })
+    }
+    pub fn removals(&mut self, author: &str) -> Result<Vec<super::RemovalRow>> {
+        self.with_stream(async {
+            rows(&self.connection, "SELECT kind,project_key,name,removed_at FROM agentsync_removed_resources WHERE author_email=?", [author]).await?
+                .iter()
+                .map(|row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, integer(row, 3)?)))
+                .collect()
+        })
+    }
+    pub fn command(&mut self, sql: &str) -> Result<()> {
+        // Stop between requests so the heartbeat can never open a new stream after commit.
+        if let Some(heartbeat) = self.heartbeat.take() {
+            let mut stream = self.runtime.block_on(self.stream.lock());
+            heartbeat.abort();
+            if let Some(error) = stream.failure.take()
+                && sql == "COMMIT"
+            {
+                bail!("{error}");
+            }
+        }
+        self.run(async {
+            self.connection.execute(sql, ()).await?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn write_batch(
+        &mut self,
+        author: &str,
+        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         // Validate the full batch before opening the remote write transaction.
         for (resource, _) in resources {
+            crate::operation::check()?;
             validate_relative_path(&resource.path)?;
         }
-        self.runtime.block_on(async {
-            let transaction = request(self.connection.transaction_with_behavior(libsql::TransactionBehavior::Immediate)).await?;
-            let result: Result<()> = async {
+        self.with_stream(async {
+            let transaction = &self.connection;
                 for (resource,requested) in resources {
                     let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *requested };
                     let identity = serde_json::to_vec(&(author,agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),&resource.path))?;
@@ -121,38 +323,33 @@ impl LibsqlDatabase {
                         params![sha256(&identity),agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),resource.path.clone(),resource.content.clone(),resource.sha256(),visibility.as_str(),author,timestamp(resource.modified_at)?,now,now])).await
                         .with_context(|| format!("could not upload {}",resource.path))?;
                 }
-                Ok(())
-            }.await;
-            match result {
-                Ok(()) => { request(transaction.commit()).await?; Ok(resources.len()) },
-                Err(error) => { let _ = request(transaction.rollback()).await; Err(error) },
-            }
+            Ok(resources.len())
         })
     }
     pub fn pull(
         &mut self,
         viewer: &str,
         author: &str,
-        agent: AgentName,
+        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
     ) -> Result<Vec<RemoteResource>> {
-        self.run(async {
+        self.with_stream(async {
             let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) ORDER BY kind,path",
                 params![agent.as_str(),context.scope.as_str(),context.database_project_key(),kind.map(ResourceKind::as_str),kind.map(ResourceKind::as_str),author,viewer]).await?;
             data.iter().map(remote).collect()
         })
     }
-    pub fn skills(&mut self, viewer: &str, agent: AgentName) -> Result<Vec<StoredResource>> {
-        self.run(async {
+    pub fn skills(&mut self, viewer: &str, agent: Archive) -> Result<Vec<StoredResource>> {
+        self.with_stream(async {
             let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind='skills' AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path",params![agent.as_str(),viewer]).await?;
             data.iter().map(|row| Ok(StoredResource {scope:scope(row,8)?,project_key:text(row,9)?,resource:remote(row)?})).collect()
         })
     }
     pub fn list(&mut self, filter: ListFilter<'_>) -> Result<Vec<ResourceSummary>> {
-        self.run(async {
+        self.with_stream(async {
             let data = rows(&self.connection,"SELECT kind,scope,project_key,path,length(content),visibility,author_email,updated_at,sync_version FROM agentsync_resources WHERE agent=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR scope=?) AND (? IS NULL OR kind=?) AND (? IS NULL OR project_key=?) AND (? IS NULL OR visibility=?) AND (? IS NULL OR author_email=?) ORDER BY updated_at DESC,author_email,path",
-                params![filter.agent.as_str(),filter.viewer_email,filter.scope.map(Scope::as_str),filter.scope.map(Scope::as_str),filter.kind.map(ResourceKind::as_str),filter.kind.map(ResourceKind::as_str),filter.project_key,filter.project_key,filter.visibility.map(Visibility::as_str),filter.visibility.map(Visibility::as_str),filter.author,filter.author]).await?;
+                params![filter.archive.as_str(),filter.viewer_email,filter.scope.map(Scope::as_str),filter.scope.map(Scope::as_str),filter.kind.map(ResourceKind::as_str),filter.kind.map(ResourceKind::as_str),filter.project_key,filter.project_key,filter.visibility.map(Visibility::as_str),filter.visibility.map(Visibility::as_str),filter.author,filter.author]).await?;
             data.iter().map(|row| {
                 let date = chrono::DateTime::from_timestamp_micros(integer(row,7)?).context("invalid stored update timestamp")?;
                 Ok(ResourceSummary {kind:parse_kind(&text(row,0)?)?,scope:scope(row,1)?,project_key:text(row,2)?,path:text(row,3)?,size:integer(row,4)?,visibility:parse_visibility(&text(row,5)?)?,author_email:text(row,6)?,updated_at:date.format("%Y-%m-%d %H:%M:%S").to_string(),sync_version:integer(row,8)?})
@@ -166,8 +363,7 @@ impl LibsqlDatabase {
         })
     }
 }
-// Apply the timeout per write request so large archives can make progress without
-// being rolled back solely because the complete upload takes more than 30 seconds.
+// Bound each network wait while allowing large transfers to keep making progress.
 async fn request<T>(operation: impl Future<Output = libsql::Result<T>>) -> Result<T> {
     tokio::time::timeout(Duration::from_secs(30), operation)
         .await
@@ -175,9 +371,9 @@ async fn request<T>(operation: impl Future<Output = libsql::Result<T>>) -> Resul
         .map_err(Into::into)
 }
 async fn rows(connection: &Connection, sql: &str, params: impl IntoParams) -> Result<Vec<Row>> {
-    let mut cursor = connection.query(sql, params).await?;
+    let mut cursor = request(connection.query(sql, params)).await?;
     let mut rows = Vec::new();
-    while let Some(row) = cursor.next().await? {
+    while let Some(row) = request(cursor.next()).await? {
         rows.push(row);
     }
     Ok(rows)

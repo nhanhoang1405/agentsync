@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sync-") as directory:
         home, project, skill, session = fixture(directory)
         config = Path(directory) / "config"
-        env = {**os.environ, "CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(home.parent / "claude"), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -57,11 +57,11 @@ def main():
         sync()
         assert not (home / "skills/other").exists(), "sync-all must not import others' public resources"
         # Connect through the real TUI, then reuse its privately saved URL in CLI.
-        with TuiSession(BINARY, env={"CODEX_HOME": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\r")
             s.wait_for("helper.txt")
-            s.click_text("SKILL.md", within=(0,4,40,33))
+            s.click_text("SKILL.md", within=(0,1,48,17))
             s.wait_for("newer local payload")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")
@@ -75,11 +75,11 @@ def main():
             saved_env = {**env, "XDG_CONFIG_HOME": str(s.config_dir), "AGENTSYNC_DATABASE_URL": ""}
             result = subprocess.check_output([BINARY, "sync-all"], env=saved_env, cwd=project, text=True)
             assert "Uploaded: 0" in result
-            # Push every skill file with chosen visibility through the terminal.
-            s.send(b"\x1b[19~\x1b[17~")  # F8 visibility, F6 push.
+            # Push every skill file without changing its visibility through the terminal.
+            s.send(b"\x1b[19~\x1b[17~")  # F8 has no effect on Skills, F6 pushes.
             s.wait_for("Uploaded: 2", timeout=20)
-            assert sql("SELECT count(*) FROM agentsync_resources WHERE scope='global' AND path LIKE 'skills/sample/%' AND visibility='public'") == "2"
-            s.send(b"\x1b2")
+            assert sql("SELECT count(*) FROM agentsync_resources WHERE scope='global' AND path LIKE 'skills/sample/%' AND visibility='private'") == "2"
+            s.send(b"\x1b1\t")
             s.wait_for("other@example.com", timeout=20)
             s.send(b"/")
             s.wait_for("Filter the browser")
@@ -107,6 +107,10 @@ def main():
             s.wait_absent("Replace differing local files", timeout=20)
             s.wait_for("Downloaded: 1", timeout=20)
             assert (skill / "SKILL.md").read_text() == "newer local payload"
+            s.send(b"\x1b2")
+            s.wait_for("Remote projects")
+            s.wait_absent("Remote projects · refreshing", timeout=20)
+            s.click_text("1 session [private] sample-project", within=(60, 1, 60, 33))
             s.send(b"\x11")
             s.wait_exit()
         # Corrupt remote content is rejected before writing it.

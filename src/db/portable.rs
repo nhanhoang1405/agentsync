@@ -5,7 +5,7 @@ use super::{
     url::{portable_url, sqlite_options},
 };
 use crate::model::{
-    AgentName, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
     SyncContext, Visibility, parse_kind, parse_visibility, sha256, validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
@@ -141,28 +141,212 @@ impl PortableDatabase {
     pub fn push_with_visibility(
         &mut self,
         author: &str,
-        agent: AgentName,
+        agent: Archive,
+        context: &SyncContext,
+        resources: &[(&LocalResource, Visibility)],
+    ) -> Result<usize> {
+        self.command("BEGIN")?;
+        let result = self.write_batch(author, agent, context, resources);
+        if result.is_ok() {
+            self.command("COMMIT")?;
+        } else {
+            self.command("ROLLBACK")?;
+        }
+        result
+    }
+    pub fn begin_sync(&mut self) -> Result<()> {
+        if self.mysql {
+            self.command("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")?;
+            self.command("BEGIN")
+        } else {
+            self.command("BEGIN IMMEDIATE")
+        }
+    }
+    pub fn record_project(&mut self, author: &str, key: &str, name: &str) -> Result<()> {
+        let sql = if self.mysql {
+            "INSERT INTO agentsync_session_projects(author_email,project_key,name) VALUES (?,?,?) ON DUPLICATE KEY UPDATE project_key=VALUES(project_key)"
+        } else {
+            "INSERT INTO agentsync_session_projects(author_email,project_key,name) VALUES (?,?,?) ON CONFLICT(author_email,project_key) DO NOTHING"
+        };
+        self.runtime.block_on(
+            sqlx::query(sql)
+                .bind(author)
+                .bind(key)
+                .bind(name)
+                .execute(&mut self.connection),
+        )?;
+        Ok(())
+    }
+    pub fn projects(&mut self, viewer: &str) -> Result<Vec<super::ProjectRow>> {
+        self.runtime.block_on(async {
+            sqlx::query(super::HISTORY_PROJECTS)
+                .bind(viewer)
+                .fetch_all(&mut self.connection)
+                .await?
+                .iter()
+                .map(|r| {
+                    Ok((
+                        text(r, 0)?,
+                        text(r, 1)?,
+                        text(r, 2)?,
+                        text(r, 3)?,
+                        r.try_get(4)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+    pub fn set_project_public(&mut self, author: &str, key: &str, public: bool) -> Result<()> {
+        let sql = if public && self.mysql {
+            "INSERT INTO agentsync_public_projects(author_email,project_key) VALUES (?,?) ON DUPLICATE KEY UPDATE project_key=VALUES(project_key)"
+        } else if public {
+            "INSERT INTO agentsync_public_projects(author_email,project_key) VALUES (?,?) ON CONFLICT(author_email,project_key) DO NOTHING"
+        } else {
+            "DELETE FROM agentsync_public_projects WHERE author_email=? AND project_key=?"
+        };
+        self.runtime.block_on(
+            sqlx::query(sql)
+                .bind(author)
+                .bind(key)
+                .execute(&mut self.connection),
+        )?;
+        Ok(())
+    }
+    pub fn resource_paths(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<super::ResourceLocation>> {
+        self.runtime.block_on(async {
+            sqlx::query("SELECT scope,project_key,path FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?")
+                .bind(author)
+                .bind(agent.as_str())
+                .bind(kind.as_str())
+                .fetch_all(&mut self.connection)
+                .await?
+                .iter()
+                .map(|row| Ok((scope(&text(row, 0)?)?, text(row, 1)?, text(row, 2)?)))
+                .collect()
+        })
+    }
+    pub fn delete_resources(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+        rows: &[super::ResourceLocation],
+    ) -> Result<usize> {
+        self.runtime.block_on(async {
+            let mut deleted = 0;
+            for (row_scope, key, path) in rows {
+                crate::operation::check()?;
+                deleted += sqlx::query("DELETE FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=? AND scope=? AND project_key=? AND path=?")
+                    .bind(author)
+                    .bind(agent.as_str())
+                    .bind(kind.as_str())
+                    .bind(row_scope.as_str())
+                    .bind(key)
+                    .bind(path)
+                    .execute(&mut self.connection)
+                    .await?
+                    .rows_affected();
+            }
+            Ok(usize::try_from(deleted)?)
+        })
+    }
+    pub fn delete_skill_versions(
+        &mut self,
+        _author: &str,
+        _agent: Archive,
+        _scope: Scope,
+        _key: &str,
+        _name: &str,
+    ) -> Result<()> {
+        // Skill snapshots are kept only by the Postgres schema.
+        Ok(())
+    }
+    pub fn forget_project(&mut self, author: &str, key: &str) -> Result<()> {
+        self.runtime.block_on(async {
+            for table in ["agentsync_session_projects", "agentsync_public_projects"] {
+                sqlx::query(&format!(
+                    "DELETE FROM {table} WHERE author_email=? AND project_key=?"
+                ))
+                .bind(author)
+                .bind(key)
+                .execute(&mut self.connection)
+                .await?;
+            }
+            Ok(())
+        })
+    }
+    pub fn record_removals(
+        &mut self,
+        author: &str,
+        kind: ResourceKind,
+        names: &[(String, String)],
+        removed_at: i64,
+    ) -> Result<()> {
+        let sql = if self.mysql {
+            "INSERT INTO agentsync_removed_resources(author_email,kind,project_key,name,removed_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE removed_at=VALUES(removed_at)"
+        } else {
+            "INSERT INTO agentsync_removed_resources(author_email,kind,project_key,name,removed_at) VALUES (?,?,?,?,?) ON CONFLICT(author_email,kind,project_key,name) DO UPDATE SET removed_at=excluded.removed_at"
+        };
+        self.runtime.block_on(async {
+            for (key, name) in names {
+                sqlx::query(sql)
+                    .bind(author)
+                    .bind(kind.as_str())
+                    .bind(key)
+                    .bind(name)
+                    .bind(removed_at)
+                    .execute(&mut self.connection)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+    pub fn removals(&mut self, author: &str) -> Result<Vec<super::RemovalRow>> {
+        self.runtime.block_on(async {
+            sqlx::query("SELECT kind,project_key,name,removed_at FROM agentsync_removed_resources WHERE author_email=?")
+                .bind(author)
+                .fetch_all(&mut self.connection)
+                .await?
+                .iter()
+                .map(|row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, row.try_get(3)?)))
+                .collect()
+        })
+    }
+    pub fn command(&mut self, sql: &str) -> Result<()> {
+        self.runtime
+            .block_on(sqlx::query(sql).execute(&mut self.connection))?;
+        Ok(())
+    }
+    pub fn write_batch(
+        &mut self,
+        author: &str,
+        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         self.runtime.block_on(async {
-            let mut transaction = self.connection.begin().await?;
+
             let insert = "INSERT INTO agentsync_resources(resource_key,agent,kind,scope,project_key,path,content,content_sha256,visibility,author_email,source_modified_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
             let update = if self.mysql { " ON DUPLICATE KEY UPDATE content=VALUES(content),content_sha256=VALUES(content_sha256),visibility=VALUES(visibility),source_modified_at=VALUES(source_modified_at),sync_version=agentsync_resources.sync_version+1,updated_at=VALUES(updated_at)" }
                 else { " ON CONFLICT(resource_key) DO UPDATE SET content=excluded.content,content_sha256=excluded.content_sha256,visibility=excluded.visibility,source_modified_at=excluded.source_modified_at,sync_version=agentsync_resources.sync_version+1,updated_at=excluded.updated_at" };
             let query = format!("{insert}{update}");
             for (resource,visibility) in resources {
-                validate_relative_path(&resource.path)?;
+                crate::operation::check()?; validate_relative_path(&resource.path)?;
                 let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *visibility };
                 let identity = serde_json::to_vec(&(author,agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),&resource.path))?;
                 let now = timestamp(SystemTime::now())?;
                 sqlx::query(&query).bind(sha256(&identity)).bind(agent.as_str()).bind(resource.kind.as_str())
                     .bind(context.scope.as_str()).bind(context.database_project_key()).bind(&resource.path)
                     .bind(&resource.content).bind(resource.sha256()).bind(visibility.as_str()).bind(author)
-                    .bind(timestamp(resource.modified_at)?).bind(now).bind(now).execute(&mut *transaction).await
+                    .bind(timestamp(resource.modified_at)?).bind(now).bind(now).execute(&mut self.connection).await
                     .with_context(|| format!("could not upload {}",resource.path))?;
             }
-            transaction.commit().await?;
+
             Ok(resources.len())
         })
     }
@@ -170,7 +354,7 @@ impl PortableDatabase {
         &mut self,
         viewer: &str,
         author: &str,
-        agent: AgentName,
+        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
     ) -> Result<Vec<RemoteResource>> {
@@ -178,7 +362,7 @@ impl PortableDatabase {
             .bind(agent.as_str()).bind(context.scope.as_str()).bind(context.database_project_key()).bind(kind.map(ResourceKind::as_str)).bind(kind.map(ResourceKind::as_str)).bind(author).bind(viewer).fetch_all(&mut self.connection))?;
         rows.iter().map(remote).collect()
     }
-    pub fn skills(&mut self, viewer: &str, agent: AgentName) -> Result<Vec<StoredResource>> {
+    pub fn skills(&mut self, viewer: &str, agent: Archive) -> Result<Vec<StoredResource>> {
         let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind='skills' AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path")
             .bind(agent.as_str()).bind(viewer).fetch_all(&mut self.connection))?;
         rows.iter()
@@ -202,7 +386,7 @@ impl PortableDatabase {
         );
         let rows = self.runtime.block_on(
             sqlx::query(&query)
-                .bind(filter.agent.as_str())
+                .bind(filter.archive.as_str())
                 .bind(filter.viewer_email)
                 .bind(filter.scope.map(Scope::as_str))
                 .bind(filter.scope.map(Scope::as_str))

@@ -11,16 +11,17 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{AgentAdapter, WriteOutcome, adapter},
+    agent::{ClaudeAdapter, WriteOutcome},
     config::{Config, config_path, open_lock},
     db::{Database, ListFilter},
     history::{
-        ChatSession, SessionSummary, clear_session_cache, discover_agent_sessions,
-        read_agent_session, validated_session_path,
+        ChatSession, SessionSummary, clear_session_cache, discover_sessions, read_session,
+        validated_session_path,
     },
     model::{
-        AgentName, LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary,
-        Scope, SyncContext, Visibility, sha256, skill_name, skill_path_parts, system_times_match,
+        LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Scope,
+        SyncContext, Visibility, session_id, sha256, skill_name, skill_path_parts,
+        system_times_match,
     },
     project,
 };
@@ -74,9 +75,6 @@ pub struct PushRequest {
     pub project_root: Option<String>,
     pub project_key: Option<String>,
     pub resource: String,
-    pub default_visibility: Visibility,
-    #[serde(default)]
-    pub skill_visibility: HashMap<String, Visibility>,
     pub skill_name: Option<String>,
 }
 
@@ -111,50 +109,29 @@ pub struct SyncResult {
     pub resources: Vec<ResourceSummary>,
 }
 
-// Keep the original skills namespace so existing versions remain readable.
-const SKILL_ARCHIVE: AgentName = AgentName::Codex;
-
-fn archives(selection: ResourceSelection) -> &'static [AgentName] {
-    match selection {
-        ResourceSelection::Histories => &[AgentName::Codex, AgentName::Claude],
-        _ => &[SKILL_ARCHIVE],
-    }
-}
 pub const ARCHIVED_SESSIONS: &str = "";
 
 struct Workspace {
-    codex: Box<dyn AgentAdapter>,
-    claude: Box<dyn AgentAdapter>,
+    claude: ClaudeAdapter,
 }
 
 impl Workspace {
     fn new() -> Result<Self> {
         Ok(Self {
-            codex: adapter(AgentName::Codex)?,
-            claude: adapter(AgentName::Claude)?,
+            claude: ClaudeAdapter::new()?,
         })
     }
 
     fn roots(&self) -> Result<BTreeSet<PathBuf>> {
-        let mut roots = BTreeSet::from_iter(self.codex.known_project_roots()?);
-        roots.extend(self.claude.known_project_roots()?);
-        Ok(roots)
+        Ok(BTreeSet::from_iter(self.claude.known_project_roots()?))
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.claude.home().join("projects")
     }
 
     fn sessions(&self) -> Result<Vec<SessionSummary>> {
-        let mut sessions = Vec::new();
-        for (agent, root) in self.session_roots() {
-            sessions.extend(discover_agent_sessions(&root, agent)?);
-        }
-        sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
-        Ok(sessions)
-    }
-
-    fn session_roots(&self) -> [(AgentName, PathBuf); 2] {
-        [
-            (AgentName::Codex, self.codex.home().join("sessions")),
-            (AgentName::Claude, self.claude.home().join("projects")),
-        ]
+        discover_sessions(&self.sessions_root())
     }
 
     fn project_sessions<'a>(
@@ -163,25 +140,21 @@ impl Workspace {
         sessions: &'a [SessionSummary],
     ) -> Result<Vec<&'a SessionSummary>> {
         let indexed = read_project_sessions(context)?;
-        let codex_root = self.codex.home().join("sessions");
-        let claude_root = self.claude.home().join("projects");
+        let root = self.sessions_root();
         Ok(sessions
             .iter()
             .filter(|session| {
                 if path_belongs_to(&session.project_path, &context.project_root) {
                     return true;
                 }
-                let (root, archive) = match session.agent {
-                    AgentName::Codex => (&codex_root, "sessions"),
-                    AgentName::Claude => (&claude_root, "claude/projects"),
-                };
                 Path::new(&session.path)
-                    .strip_prefix(root)
+                    .strip_prefix(&root)
                     .ok()
                     .and_then(|relative| {
-                        crate::agent::archive_path(&Path::new(archive).join(relative)).ok()
+                        crate::agent::archive_path(&Path::new("claude/projects").join(relative))
+                            .ok()
                     })
-                    .is_some_and(|path| indexed.contains(&path))
+                    .is_some_and(|path| indexed.contains(&history_key(&path)))
             })
             .collect())
     }
@@ -190,16 +163,8 @@ impl Workspace {
         &self,
         context: &SyncContext,
         selection: ResourceSelection,
-        archive: AgentName,
     ) -> Result<Vec<LocalResource>> {
-        if archive == AgentName::Claude {
-            return Ok(self.claude.discover(context, selection)?.resources);
-        }
-        let mut resources = self.codex.discover(context, selection)?.resources;
-        if selection == ResourceSelection::Skills {
-            resources.extend(self.claude.discover(context, selection)?.resources);
-        }
-        Ok(resources)
+        Ok(self.claude.discover(context, selection)?.resources)
     }
 
     fn write(
@@ -208,51 +173,7 @@ impl Workspace {
         resource: &RemoteResource,
         result: &mut SyncResult,
     ) -> Result<()> {
-        match resource.kind {
-            ResourceKind::Histories if resource.path.starts_with("claude/") => {
-                result.record(self.claude.write(context, resource)?);
-            }
-            ResourceKind::Skills => {
-                let claude_active = self.claude.home().is_dir()
-                    || (context.scope == Scope::Project
-                        && context.project_root.join(".claude").is_dir());
-                let codex_active = self.codex.home().is_dir()
-                    || !claude_active
-                    || (context.scope == Scope::Project
-                        && [".agents/skills", ".codex"]
-                            .iter()
-                            .any(|path| context.project_root.join(path).is_dir()));
-                if codex_active {
-                    if let Some(other_path) = alternate_project_skill_path(&resource.path)
-                        && let Some((_, relative)) = skill_path_parts(&resource.path)
-                    {
-                        let skill_directory_exists = |path: &str| {
-                            let directory =
-                                path[..path.len() - relative.len()].trim_end_matches('/');
-                            context.project_root.join(directory).is_dir()
-                        };
-                        let current_exists = skill_directory_exists(&resource.path);
-                        let other_exists = skill_directory_exists(&other_path);
-                        let write_current = current_exists
-                            || (!other_exists && resource.path.starts_with(".agents/skills/"));
-                        if other_exists || !write_current {
-                            let mut alias = resource.clone();
-                            alias.path = other_path;
-                            result.record(self.codex.write(context, &alias)?);
-                        }
-                        if write_current {
-                            result.record(self.codex.write(context, resource)?);
-                        }
-                    } else {
-                        result.record(self.codex.write(context, resource)?);
-                    }
-                }
-                if claude_active {
-                    result.record(self.claude.write(context, resource)?);
-                }
-            }
-            _ => result.record(self.codex.write(context, resource)?),
-        }
+        result.record(self.claude.write(context, resource)?);
         Ok(())
     }
 }
@@ -313,12 +234,120 @@ pub fn list_projects() -> Result<Vec<ProjectView>> {
     Ok(projects)
 }
 
+#[derive(Clone)]
+pub struct HistoryProject {
+    pub key: String,
+    pub name: String,
+    pub sessions: usize,
+    pub visibility: Visibility,
+    /// Set only for projects shared by another author.
+    pub shared_by: Option<String>,
+}
+
+pub fn local_projects() -> Result<Vec<HistoryProject>> {
+    let workspace = Workspace::new()?;
+    let sessions = workspace.sessions()?;
+    let mut groups = BTreeMap::new();
+    for root in workspace.roots()? {
+        let context = project::context(Scope::Project, Some(&root), None)?;
+        let matching = workspace.project_sessions(&context, &sessions)?;
+        let name = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let (_, paths) = groups
+            .entry(context.project_key)
+            .or_insert_with(|| (name, BTreeSet::new()));
+        paths.extend(matching.into_iter().map(|session| &session.path));
+    }
+    let mut projects: Vec<_> = groups
+        .into_iter()
+        .map(|(key, (name, paths))| HistoryProject {
+            key,
+            name,
+            sessions: paths.len(),
+            visibility: Visibility::Private,
+            shared_by: None,
+        })
+        .collect();
+    projects.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(projects)
+}
+
+pub fn remote_projects(config: &Config) -> Result<Vec<HistoryProject>> {
+    let (config, mut db) = connected_database(config)?;
+    db.projects(&config.email)?
+        .into_iter()
+        .map(|(author, key, name, visibility, count)| {
+            Ok(HistoryProject {
+                key,
+                name,
+                sessions: usize::try_from(count)?,
+                visibility: crate::model::parse_visibility(&visibility)?,
+                shared_by: (author != config.email).then_some(author),
+            })
+        })
+        .collect()
+}
+
+pub fn set_project_visibility(
+    config: &Config,
+    project: &HistoryProject,
+    visibility: Visibility,
+) -> Result<()> {
+    if project.shared_by.is_some() {
+        bail!("Only the project owner can change visibility");
+    }
+    let (config, mut db) = connected_database(config)?;
+    db.transaction(|db| {
+        db.record_project(&config.email, &project.key, &project.name)?;
+        db.set_project_public(
+            &config.email,
+            &project.key,
+            visibility == Visibility::Public,
+        )
+    })
+}
+
+/// Remove one of the user's skills from the archive. Local copies stay; sync
+/// skips them until one of their files is edited after the removal.
+pub fn remove_remote_skill(config: &Config, skill: &RemoteSkillView) -> Result<usize> {
+    let _lock = sync_lock()?;
+    let (config, mut db) = connected_database(config)?;
+    if skill.author_email != config.email {
+        bail!("Only the author can remove a skill from the archive");
+    }
+    db.transaction(|db| {
+        db.remove_skill(
+            &config.email,
+            skill.scope,
+            &skill.project_key,
+            &skill.name,
+            std::time::SystemTime::now(),
+        )
+    })
+}
+
+/// Remove one of the user's projects and its sessions from the archive.
+/// Local transcripts stay; sync skips them until they change again.
+pub fn remove_remote_project(config: &Config, project: &HistoryProject) -> Result<usize> {
+    if project.shared_by.is_some() {
+        bail!("Only the project owner can remove its sessions");
+    }
+    let _lock = sync_lock()?;
+    let (config, mut db) = connected_database(config)?;
+    db.transaction(|db| {
+        db.remove_project_sessions(&config.email, &project.key, std::time::SystemTime::now())
+    })
+}
+
 pub fn list_skills() -> Result<Vec<SkillView>> {
     let workspace = Workspace::new()?;
     let mut skills = BTreeMap::new();
     collect_skills(
         &workspace,
-        global_context(workspace.codex.home()),
+        global_context(workspace.claude.home()),
         &mut skills,
     )?;
     for root in workspace.roots()? {
@@ -330,7 +359,7 @@ pub fn list_skills() -> Result<Vec<SkillView>> {
 
 pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
     let (config, mut database) = connected_database(config)?;
-    let stored = database.skills(&config.email, SKILL_ARCHIVE)?;
+    let stored = database.skills(&config.email)?;
     let mut skills = BTreeMap::new();
 
     let mut latest = BTreeMap::new();
@@ -340,7 +369,7 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
             resource.author_email.clone(),
             item.scope.as_str(),
             item.project_key.clone(),
-            logical_path(&resource.path).into_owned(),
+            resource.path.clone(),
         );
         let rank = (resource.modified_at, resource.sync_version);
         latest
@@ -358,6 +387,9 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
         let Some((name, relative)) = skill_path_parts(&resource.path) else {
             continue;
         };
+        if !visible_skill_file(relative) {
+            continue;
+        }
         let name = name.to_owned();
         let relative = relative.to_owned();
         let Ok(content) = String::from_utf8(resource.content) else {
@@ -421,13 +453,8 @@ pub fn list_sessions(project_path: &str) -> Result<Vec<SessionSummary>> {
 }
 
 pub fn load_session(path: &str) -> Result<ChatSession> {
-    let workspace = Workspace::new()?;
-    for (agent, root) in workspace.session_roots() {
-        if let Ok(path) = validated_session_path(&root, Path::new(path)) {
-            return read_agent_session(&path, agent);
-        }
-    }
-    bail!("session path is outside the agent sessions directories");
+    let root = Workspace::new()?.sessions_root();
+    read_session(&validated_session_path(&root, Path::new(path))?)
 }
 
 pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
@@ -441,41 +468,38 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
     let (config, mut database) = connected_database(config)?;
-    let mut result = SyncResult::default();
-    for &archive in archives(selection) {
-        let mut local = workspace.discover(&context, selection, archive)?;
+    database.transaction(|database| {
+        let mut result = SyncResult::default();
+        let archive = selection.archive();
+        let mut local = workspace.discover(&context, selection)?;
         filter_local_skill(&mut local, request.skill_name.as_deref())?;
         let mut local = latest_local(local);
-        if selection == ResourceSelection::Skills {
-            let remote = database.pull(
+        let previous = if selection == ResourceSelection::Skills {
+            latest_remote(database.pull(
                 &config.email,
                 &config.email,
                 archive,
                 &context,
                 selection.exact(),
-            )?;
-            let remote = latest_remote(remote);
-            for (path, resource) in &mut local {
-                if let Some(remote) = remote.get(path) {
-                    resource.path.clone_from(&remote.path);
-                }
-            }
-        }
+            )?)
+        } else {
+            BTreeMap::new()
+        };
         let uploads = local
-            .values()
-            .map(|resource| (resource, upload_visibility(resource, &request)))
+            .iter_mut()
+            .map(|(key, resource)| {
+                let visibility = previous.get(key).map_or(Visibility::Private, |row| {
+                    resource.path.clone_from(&row.path);
+                    row.visibility
+                });
+                (&*resource, visibility)
+            })
             .collect::<Vec<_>>();
         result.uploaded +=
             database.push_with_visibility(&config.email, archive, &context, &uploads)?;
-        result.resources.extend(list_for_context(
-            &mut database,
-            &config,
-            &context,
-            selection,
-            archive,
-        )?);
-    }
-    Ok(result)
+        result.resources = list_for_context(database, &config, &context, selection)?;
+        Ok(result)
+    })
 }
 
 pub fn pull(config: &Config, request: PullRequest) -> Result<SyncResult> {
@@ -489,44 +513,49 @@ pub fn pull(config: &Config, request: PullRequest) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
     let (config, mut database) = connected_database(config)?;
-    let author = request.author.as_deref().unwrap_or(&config.email);
-    let mut result = SyncResult::default();
-    for &archive in archives(selection) {
-        let mut remote =
-            database.pull(&config.email, author, archive, &context, selection.exact())?;
+    database.transaction(|database| {
+        let author = request.author.as_deref().unwrap_or(&config.email);
+        let mut result = SyncResult::default();
+        let mut remote = database.pull(
+            &config.email,
+            author,
+            selection.archive(),
+            &context,
+            selection.exact(),
+        )?;
         filter_remote_skill(&mut remote, request.skill_name.as_deref())?;
 
         let mut local_hashes = HashMap::<_, BTreeSet<_>>::new();
-        for resource in workspace.discover(&context, selection, archive)? {
+        for resource in workspace.discover(&context, selection)? {
             local_hashes
                 .entry(resource_key(resource.kind, &resource.path))
                 .or_default()
                 .insert(resource.sha256());
         }
-        for (key, resource) in latest_remote(remote) {
-            verify_remote(&resource)?;
-            if !request.overwrite
-                && local_hashes
-                    .get(&key)
-                    .is_some_and(|hashes| hashes.len() != 1 || !hashes.contains(&resource.sha256))
-            {
-                result.conflicts += 1;
-                continue;
+        let latest = latest_remote(remote);
+        if !request.overwrite {
+            result.conflicts += latest
+                .iter()
+                .filter(|(key, resource)| {
+                    local_hashes.get(*key).is_some_and(|hashes| {
+                        hashes.len() != 1 || !hashes.contains(&resource.sha256)
+                    })
+                })
+                .count();
+            if result.conflicts > 0 {
+                return Ok(result);
             }
+        }
+        for resource in latest.into_values() {
+            verify_remote(&resource)?;
             workspace.write(&context, &resource, &mut result)?;
         }
-        result.resources.extend(list_for_context(
-            &mut database,
-            &config,
-            &context,
-            selection,
-            archive,
-        )?);
-    }
-    if selection == ResourceSelection::Histories {
-        clear_session_cache();
-    }
-    Ok(result)
+        result.resources = list_for_context(database, &config, &context, selection)?;
+        if selection == ResourceSelection::Histories {
+            clear_session_cache();
+        }
+        Ok(result)
+    })
 }
 
 pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<SyncResult> {
@@ -537,50 +566,46 @@ pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<Sync
     )?;
     let _lock = sync_lock()?;
     let (config, mut database) = connected_database(config)?;
-    sync_selection_in_context(
-        &Workspace::new()?,
-        &config,
-        &mut database,
-        &context,
-        ResourceSelection::Histories,
-    )
+    database.transaction(|database| {
+        sync_context(
+            &Workspace::new()?,
+            &config,
+            database,
+            &context,
+            ResourceSelection::Histories,
+        )
+    })
 }
 
 /// Synchronize owned skills and histories, preserving existing visibility.
 pub fn sync_all(config: &Config) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
-    let mut contexts = vec![global_context(workspace.codex.home())];
+    // Projects run first so transcripts from other devices land in this
+    // checkout's Claude project directory before the global pass sees them.
+    let mut contexts = Vec::new();
     for root in workspace.roots()? {
         contexts.push(project::context(Scope::Project, Some(&root), None)?);
     }
+    contexts.push(global_context(workspace.claude.home()));
     let (config, mut database) = connected_database(config)?;
-    let mut total = SyncResult::default();
-    for context in contexts {
-        for selection in [ResourceSelection::Skills, ResourceSelection::Histories] {
-            let result = sync_selection_in_context(&workspace, &config, &mut database, &context, selection).with_context(||
-                format!("sync failed for {} {} ({selection:?}); earlier operations may already have completed",
-                    context.scope, context.project_root.display()))?;
-            total.add(result);
+    database.transaction(|database| {
+        let mut total = SyncResult::default();
+        for context in contexts {
+            for selection in [ResourceSelection::Skills, ResourceSelection::Histories] {
+                let result = sync_context(&workspace, &config, database, &context, selection)
+                    .with_context(|| {
+                        format!(
+                            "sync failed for {} {} ({selection:?})",
+                            context.scope,
+                            context.project_root.display()
+                        )
+                    })?;
+                total.add(result);
+            }
         }
-    }
-    Ok(total)
-}
-
-fn sync_selection_in_context(
-    workspace: &Workspace,
-    config: &Config,
-    database: &mut Database,
-    context: &SyncContext,
-    selection: ResourceSelection,
-) -> Result<SyncResult> {
-    let mut total = SyncResult::default();
-    for &archive in archives(selection) {
-        total.add(sync_context(
-            workspace, config, database, context, selection, archive,
-        )?);
-    }
-    Ok(total)
+        Ok(total)
+    })
 }
 
 fn sync_context(
@@ -589,9 +614,9 @@ fn sync_context(
     database: &mut Database,
     context: &SyncContext,
     selection: ResourceSelection,
-    archive: AgentName,
 ) -> Result<SyncResult> {
-    let mut local = latest_local(workspace.discover(context, selection, archive)?);
+    let archive = selection.archive();
+    let mut local = latest_local(workspace.discover(context, selection)?);
     let remote = latest_remote(database.pull(
         &config.email,
         &config.email,
@@ -599,6 +624,21 @@ fn sync_context(
         context,
         selection.exact(),
     )?);
+    skip_removed(
+        &mut local,
+        &remote,
+        &database.removals(&config.email)?,
+        context,
+    );
+    if selection == ResourceSelection::Histories {
+        for (key, row) in &remote {
+            if !local.contains_key(key)
+                && let Some(existing) = workspace.claude.existing_history(context, row)?
+            {
+                local.insert(key.clone(), existing);
+            }
+        }
+    }
     let mut uploads = Vec::new();
     for (key, resource) in &mut local {
         let previous = remote.get(key);
@@ -615,7 +655,7 @@ fn sync_context(
         ..SyncResult::default()
     };
     if selection == ResourceSelection::Skills {
-        for (resource, visibility) in uploads {
+        for &(resource, visibility) in &uploads {
             workspace.write(
                 context,
                 &RemoteResource {
@@ -652,46 +692,128 @@ fn sync_context(
                 .map(|resource| resource.path.clone())
                 .chain(remote.into_values().map(|resource| resource.path))
                 .collect();
+            let name = context
+                .project_root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            database.record_project(&config.email, &context.project_key, &name)?;
             if !paths.is_empty() {
                 save_project_sessions(context, paths)?;
             }
         }
-        clear_session_cache();
+        if result.written > 0 || result.metadata_updated > 0 {
+            clear_session_cache();
+        }
     }
-    result.resources = list_for_context(database, config, context, selection, archive)?;
+    result.resources = list_for_context(database, config, context, selection)?;
     Ok(result)
+}
+
+type ResourceMap<T> = BTreeMap<(&'static str, String), T>;
+
+/// The removal a local file falls under: its skill or Claude session.
+fn removal_group(
+    resource_kind: ResourceKind,
+    path: &str,
+    context: &SyncContext,
+) -> Option<(ResourceKind, String, String)> {
+    match resource_kind {
+        ResourceKind::Skills => skill_name(path).map(|name| {
+            (
+                resource_kind,
+                context.database_project_key().to_owned(),
+                name.to_owned(),
+            )
+        }),
+        ResourceKind::Histories => {
+            session_id(path).map(|id| (resource_kind, String::new(), id.to_owned()))
+        }
+    }
+}
+
+/// Leave out local copies of removed skills and sessions so they are not
+/// uploaded again. A group comes back once any of its local files is newer
+/// than the removal, or once the archive holds it again (an explicit push or
+/// another device's newer edit).
+fn skip_removed(
+    local: &mut ResourceMap<LocalResource>,
+    remote: &ResourceMap<RemoteResource>,
+    removals: &[crate::db::Removal],
+    context: &SyncContext,
+) {
+    if removals.is_empty() {
+        return;
+    }
+    let removed: HashMap<_, _> = removals
+        .iter()
+        .map(|removal| {
+            (
+                (
+                    removal.kind,
+                    removal.project_key.clone(),
+                    removal.name.clone(),
+                ),
+                removal.removed_at,
+            )
+        })
+        .collect();
+    let stored: std::collections::HashSet<_> = remote
+        .values()
+        .filter_map(|resource| removal_group(resource.kind, &resource.path, context))
+        .collect();
+    let mut newest = HashMap::new();
+    for resource in local.values() {
+        if let Some(group) = removal_group(resource.kind, &resource.path, context) {
+            let time = newest.entry(group).or_insert(resource.modified_at);
+            *time = (*time).max(resource.modified_at);
+        }
+    }
+    local.retain(|_, resource| {
+        let Some(group) = removal_group(resource.kind, &resource.path, context) else {
+            return true;
+        };
+        match removed.get(&group) {
+            Some(removed_at) if !stored.contains(&group) => newest[&group] > *removed_at,
+            _ => true,
+        }
+    });
 }
 
 fn sync_lock() -> Result<fs::File> {
     let path = config_path()?.with_file_name("sync.lock");
     let lock = open_lock(&path)?;
-    fs2::FileExt::lock_exclusive(&lock).context("could not lock local sync")?;
+    loop {
+        crate::operation::check()?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(lock)
 }
 
-fn alternate_project_skill_path(path: &str) -> Option<String> {
-    if let Some(relative) = path.strip_prefix(".agents/skills/") {
-        Some(format!(".codex/skills/{relative}"))
-    } else {
-        path.strip_prefix(".codex/skills/")
-            .map(|relative| format!(".agents/skills/{relative}"))
-    }
-}
-
-fn logical_path(path: &str) -> std::borrow::Cow<'_, str> {
-    match path.strip_prefix(".codex/skills/") {
-        Some(relative) => format!(".agents/skills/{relative}").into(),
-        None => path.into(),
-    }
-}
-
 fn resource_key(kind: ResourceKind, path: &str) -> (&'static str, String) {
-    let path = if kind == ResourceKind::Skills {
-        logical_path(path).into_owned()
-    } else {
-        path.to_owned()
+    let path = match kind {
+        ResourceKind::Skills => path.to_owned(),
+        ResourceKind::Histories => history_key(path),
     };
     (kind.as_str(), path)
+}
+
+/// Claude stores transcripts under an encoded working directory that differs
+/// between devices. Match them by session file instead of by that directory.
+fn history_key(path: &str) -> String {
+    match path
+        .strip_prefix("claude/projects/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((_, session)) => format!("claude/projects/*/{session}"),
+        None => path.to_owned(),
+    }
 }
 
 fn latest_local(resources: Vec<LocalResource>) -> BTreeMap<(&'static str, String), LocalResource> {
@@ -770,7 +892,8 @@ fn project_sessions_path(context: &SyncContext) -> Result<PathBuf> {
 fn read_project_sessions(context: &SyncContext) -> Result<BTreeSet<String>> {
     let path = project_sessions_path(context)?;
     match fs::read(&path) {
-        Ok(content) => serde_json::from_slice(&content)
+        Ok(content) => serde_json::from_slice::<BTreeSet<String>>(&content)
+            .map(|paths| paths.iter().map(|path| history_key(path)).collect())
             .with_context(|| format!("could not parse {}", path.display())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
@@ -780,7 +903,7 @@ fn read_project_sessions(context: &SyncContext) -> Result<BTreeSet<String>> {
 fn save_project_sessions(context: &SyncContext, paths: BTreeSet<String>) -> Result<()> {
     let mut indexed = read_project_sessions(context)?;
     let previous_count = indexed.len();
-    indexed.extend(paths);
+    indexed.extend(paths.iter().map(|path| history_key(path)));
     if indexed.len() == previous_count {
         return Ok(());
     }
@@ -788,6 +911,7 @@ fn save_project_sessions(context: &SyncContext, paths: BTreeSet<String>) -> Resu
     let parent = path
         .parent()
         .context("project sessions index has no parent")?;
+    crate::operation::before_write(&path)?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&serde_json::to_vec(&indexed)?)?;
@@ -797,16 +921,37 @@ fn save_project_sessions(context: &SyncContext, paths: BTreeSet<String>) -> Resu
     Ok(())
 }
 
+fn visible_skill_file(path: &str) -> bool {
+    if path.split('/').any(|part| part.starts_with('.')) {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ![
+        "openai.yaml",
+        "openai.yml",
+        "metadata.yaml",
+        "metadata.yml",
+        "metadata.json",
+        "Thumbs.db",
+        "desktop.ini",
+    ]
+    .iter()
+    .any(|metadata| name.eq_ignore_ascii_case(metadata))
+}
+
 fn collect_skills(
     workspace: &Workspace,
     context: SyncContext,
     skills: &mut BTreeMap<String, SkillView>,
 ) -> Result<()> {
-    let local = workspace.discover(&context, ResourceSelection::Skills, SKILL_ARCHIVE)?;
+    let local = workspace.discover(&context, ResourceSelection::Skills)?;
     for resource in latest_local(local).into_values() {
         let Some((name, relative)) = skill_path_parts(&resource.path) else {
             continue;
         };
+        if !visible_skill_file(relative) {
+            continue;
+        }
         let name = name.to_owned();
         let relative = relative.to_owned();
         let id = format!("{}:{}:{name}", context.scope, context.project_key);
@@ -919,29 +1064,23 @@ fn history_direction(
             {
                 HistoryDirection::Unchanged
             }
-            Some(remote_modified_at) => match local.modified_at.cmp(&remote_modified_at) {
-                std::cmp::Ordering::Greater => HistoryDirection::Upload,
-                std::cmp::Ordering::Less => HistoryDirection::Download,
-                std::cmp::Ordering::Equal if local.sha256() == remote.sha256 => {
-                    HistoryDirection::Unchanged
+            Some(remote_modified_at) => {
+                match chrono::DateTime::<chrono::Utc>::from(local.modified_at)
+                    .timestamp_micros()
+                    .cmp(
+                        &chrono::DateTime::<chrono::Utc>::from(remote_modified_at)
+                            .timestamp_micros(),
+                    ) {
+                    std::cmp::Ordering::Greater => HistoryDirection::Upload,
+                    std::cmp::Ordering::Less => HistoryDirection::Download,
+                    std::cmp::Ordering::Equal if local.sha256() == remote.sha256 => {
+                        HistoryDirection::Unchanged
+                    }
+                    std::cmp::Ordering::Equal => HistoryDirection::Download,
                 }
-                std::cmp::Ordering::Equal => HistoryDirection::Download,
-            },
+            }
         },
     }
-}
-
-fn upload_visibility(resource: &LocalResource, request: &PushRequest) -> Visibility {
-    if resource.kind == ResourceKind::Histories {
-        return Visibility::Private;
-    }
-    if resource.kind == ResourceKind::Skills
-        && let Some(name) = skill_name(&resource.path)
-        && let Some(visibility) = request.skill_visibility.get(name)
-    {
-        return *visibility;
-    }
-    request.default_visibility
 }
 
 fn list_for_context(
@@ -949,11 +1088,10 @@ fn list_for_context(
     config: &Config,
     context: &SyncContext,
     selection: ResourceSelection,
-    archive: AgentName,
 ) -> Result<Vec<ResourceSummary>> {
     database.list(ListFilter {
         viewer_email: &config.email,
-        agent: archive,
+        archive: selection.archive(),
         scope: Some(context.scope),
         kind: selection.exact(),
         project_key: (context.scope == Scope::Project).then_some(context.database_project_key()),
@@ -964,11 +1102,9 @@ fn list_for_context(
 
 fn sync_selection(value: &str) -> Result<ResourceSelection> {
     match value {
-        "tools" => Ok(ResourceSelection::Tools),
         "skills" => Ok(ResourceSelection::Skills),
         "histories" | "history" => Ok(ResourceSelection::Histories),
-        "all" => bail!("select tools, skills, or histories in the app"),
-        "instructions" => bail!("the app does not synchronize AGENTS.md files"),
+        "all" => bail!("select skills or histories in the app"),
         _ => bail!("unknown resource type `{value}`"),
     }
 }
@@ -1017,25 +1153,13 @@ mod tests {
         }
     }
 
-    fn request() -> PushRequest {
-        PushRequest {
-            scope: Scope::Global,
-            project_root: None,
-            project_key: None,
-            resource: "all".to_owned(),
-            default_visibility: Visibility::Public,
-            skill_visibility: HashMap::from([("private-skill".to_owned(), Visibility::Private)]),
-            skill_name: None,
-        }
-    }
-
     fn remote_history(
         content: &[u8],
         modified_at: Option<SystemTime>,
     ) -> crate::model::RemoteResource {
         crate::model::RemoteResource {
             kind: ResourceKind::Histories,
-            path: "sessions/a.jsonl".to_owned(),
+            path: "claude/projects/p/a.jsonl".to_owned(),
             content: content.to_vec(),
             sha256: sha256(content),
             visibility: Visibility::Private,
@@ -1046,30 +1170,82 @@ mod tests {
     }
 
     #[test]
-    fn histories_cannot_be_made_public() {
+    fn claude_transcripts_match_across_project_directories() {
+        let key = |path| resource_key(ResourceKind::Histories, path);
         assert_eq!(
-            upload_visibility(
-                &resource(ResourceKind::Histories, "sessions/a.jsonl"),
-                &request()
+            key("claude/projects/-home-a-app/s.jsonl"),
+            key("claude/projects/-Users-b-app/s.jsonl")
+        );
+        assert_ne!(
+            key("claude/projects/a/s.jsonl"),
+            key("claude/projects/a/s/subagents/x.jsonl")
+        );
+        assert_eq!(key("claude/history.jsonl").1, "claude/history.jsonl");
+    }
+
+    #[test]
+    fn removed_skills_and_sessions_are_not_uploaded_again_until_they_change() {
+        use std::time::Duration;
+        let removed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let at = |seconds, kind, path| LocalResource {
+            modified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+            ..resource(kind, path)
+        };
+        let global = global_context(Path::new("/claude"));
+        let removal = |kind, name: &str| crate::db::Removal {
+            kind,
+            project_key: String::new(),
+            name: name.to_owned(),
+            removed_at,
+        };
+        let removals = [
+            removal(ResourceKind::Skills, "old"),
+            removal(ResourceKind::Skills, "edited"),
+            removal(ResourceKind::Skills, "pushed"),
+            removal(ResourceKind::Histories, "s1"),
+        ];
+        let mut local = latest_local(vec![
+            at(50, ResourceKind::Skills, "skills/old/SKILL.md"),
+            at(50, ResourceKind::Skills, "skills/edited/SKILL.md"),
+            at(150, ResourceKind::Skills, "skills/edited/notes.md"),
+            at(50, ResourceKind::Skills, "skills/pushed/SKILL.md"),
+            at(50, ResourceKind::Skills, "skills/kept/SKILL.md"),
+            at(50, ResourceKind::Histories, "claude/projects/p/s1.jsonl"),
+            at(
+                50,
+                ResourceKind::Histories,
+                "claude/projects/p/s1/subagents/a.jsonl",
             ),
-            Visibility::Private
+            at(50, ResourceKind::Histories, "claude/projects/p/s2.jsonl"),
+            at(50, ResourceKind::Histories, "claude/history.jsonl"),
+        ]);
+        let remote = latest_remote(vec![crate::model::RemoteResource {
+            kind: ResourceKind::Skills,
+            path: "skills/pushed/SKILL.md".into(),
+            ..remote_history(b"", None)
+        }]);
+        skip_removed(&mut local, &remote, &removals, &global);
+        let paths: Vec<_> = local
+            .values()
+            .map(|resource| resource.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "claude/history.jsonl",
+                "claude/projects/p/s2.jsonl",
+                "skills/edited/SKILL.md",
+                "skills/edited/notes.md",
+                "skills/kept/SKILL.md",
+                "skills/pushed/SKILL.md",
+            ]
         );
     }
 
     #[test]
-    fn skills_can_override_the_default_visibility() {
-        assert_eq!(
-            upload_visibility(
-                &resource(ResourceKind::Skills, "skills/private-skill/SKILL.md"),
-                &request()
-            ),
-            Visibility::Private
-        );
-    }
-
-    #[test]
-    fn instruction_sync_is_rejected() {
+    fn only_skill_and_history_sync_is_accepted() {
         assert!(sync_selection("instructions").is_err());
+        assert!(sync_selection("tools").is_err());
     }
 
     #[test]
@@ -1098,7 +1274,7 @@ mod tests {
 
     #[test]
     fn history_sync_uses_original_modification_times() {
-        let mut local = resource(ResourceKind::Histories, "sessions/a.jsonl");
+        let mut local = resource(ResourceKind::Histories, "claude/projects/p/a.jsonl");
         local.content = b"local".to_vec();
         local.modified_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20);
         let older_remote = remote_history(
@@ -1137,8 +1313,20 @@ mod tests {
     }
 
     #[test]
+    fn sync_prefers_remote_when_different_files_have_the_same_stored_timestamp() {
+        let mut local = resource(ResourceKind::Histories, "claude/projects/p/a.jsonl");
+        let stored_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        local.modified_at = stored_time + std::time::Duration::from_nanos(999);
+        let remote = remote_history(b"remote", Some(stored_time));
+        assert_eq!(
+            history_direction(Some(&local), Some(&remote)),
+            HistoryDirection::Download
+        );
+    }
+
+    #[test]
     fn history_sync_uploads_when_remote_timestamp_is_legacy() {
-        let local = resource(ResourceKind::Histories, "sessions/a.jsonl");
+        let local = resource(ResourceKind::Histories, "claude/projects/p/a.jsonl");
         let remote = remote_history(b"remote", None);
 
         assert_eq!(

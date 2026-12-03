@@ -11,23 +11,25 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentName {
-    Codex,
-    Claude,
+/// Namespace of an archive row, stored in the `agent` column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Archive {
+    Skills,
+    Histories,
 }
 
-impl AgentName {
+impl Archive {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
+            // Skills keep the namespace they were first archived under so
+            // existing rows and skill versions stay readable.
+            Self::Skills => "codex",
+            Self::Histories => "claude",
         }
     }
 }
 
-impl fmt::Display for AgentName {
+impl fmt::Display for Archive {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -58,19 +60,15 @@ impl fmt::Display for Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResourceKind {
-    Tools,
     Skills,
     Histories,
-    Instructions,
 }
 
 impl ResourceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Tools => "tools",
             Self::Skills => "skills",
             Self::Histories => "histories",
-            Self::Instructions => "instructions",
         }
     }
 }
@@ -86,10 +84,8 @@ impl FromStr for ResourceKind {
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
-            "tools" => Ok(Self::Tools),
             "skills" => Ok(Self::Skills),
             "histories" => Ok(Self::Histories),
-            "instructions" => Ok(Self::Instructions),
             _ => bail!("unknown resource kind `{value}`"),
         }
     }
@@ -97,10 +93,8 @@ impl FromStr for ResourceKind {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ResourceSelection {
-    Tools,
     Skills,
     Histories,
-    Instructions,
     #[default]
     All,
 }
@@ -110,20 +104,23 @@ impl ResourceSelection {
         self == Self::All
             || matches!(
                 (self, kind),
-                (Self::Tools, ResourceKind::Tools)
-                    | (Self::Skills, ResourceKind::Skills)
-                    | (Self::Histories, ResourceKind::Histories)
-                    | (Self::Instructions, ResourceKind::Instructions)
+                (Self::Skills, ResourceKind::Skills) | (Self::Histories, ResourceKind::Histories)
             )
     }
 
     pub fn exact(self) -> Option<ResourceKind> {
         match self {
-            Self::Tools => Some(ResourceKind::Tools),
             Self::Skills => Some(ResourceKind::Skills),
             Self::Histories => Some(ResourceKind::Histories),
-            Self::Instructions => Some(ResourceKind::Instructions),
             Self::All => None,
+        }
+    }
+
+    /// The archive namespace holding this selection.
+    pub fn archive(self) -> Archive {
+        match self {
+            Self::Histories => Archive::Histories,
+            Self::Skills | Self::All => Archive::Skills,
         }
     }
 }
@@ -261,14 +258,19 @@ pub fn sha256(content: &[u8]) -> String {
 }
 
 pub fn skill_path_parts(path: &str) -> Option<(&str, &str)> {
-    let marker = if let Some(rest) = path.strip_prefix("skills/") {
-        rest
-    } else if let Some(rest) = path.strip_prefix(".agents/skills/") {
-        rest
-    } else {
-        path.strip_prefix(".codex/skills/")?
+    path.strip_prefix("skills/")
+        .or_else(|| path.strip_prefix(".claude/skills/"))?
+        .split_once('/')
+}
+
+/// The Claude session a transcript or its companion file belongs to.
+pub fn session_id(path: &str) -> Option<&str> {
+    let (_, rest) = path.strip_prefix("claude/projects/")?.split_once('/')?;
+    let session = match rest.split_once('/') {
+        Some((directory, _)) => directory,
+        None => rest.strip_suffix(".jsonl")?,
     };
-    marker.split_once('/')
+    (!session.is_empty()).then_some(session)
 }
 
 pub fn skill_name(path: &str) -> Option<&str> {
@@ -315,6 +317,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_ids_cover_transcripts_and_companion_files() {
+        assert_eq!(
+            session_id("claude/projects/-home-app/abc.jsonl"),
+            Some("abc")
+        );
+        assert_eq!(
+            session_id("claude/projects/-home-app/abc/subagents/agent-1.jsonl"),
+            Some("abc")
+        );
+        assert_eq!(session_id("claude/history.jsonl"), None);
+        assert_eq!(session_id("claude/projects/-home-app/notes.txt"), None);
+    }
+
+    #[test]
     fn remote_paths_cannot_escape_the_destination() {
         for invalid in ["", "../secret", "/etc/passwd", "a/../../b", "./file"] {
             assert!(validate_relative_path(invalid).is_err(), "{invalid}");
@@ -340,13 +356,10 @@ mod tests {
             Some(("review", "SKILL.md"))
         );
         assert_eq!(
-            skill_path_parts(".agents/skills/review/references/checks.md"),
+            skill_path_parts(".claude/skills/review/references/checks.md"),
             Some(("review", "references/checks.md"))
         );
-        assert_eq!(
-            skill_path_parts(".codex/skills/review/SKILL.md"),
-            Some(("review", "SKILL.md"))
-        );
-        assert_eq!(skill_path_parts("AGENTS.md"), None);
+        assert_eq!(skill_path_parts(".agents/skills/review/SKILL.md"), None);
+        assert_eq!(skill_path_parts("CLAUDE.md"), None);
     }
 }

@@ -1,4 +1,4 @@
-//! Codex and Claude Code JSONL session parsing for human-friendly chat rendering.
+//! Claude Code JSONL session parsing for human-friendly chat rendering.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -13,8 +13,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
-
-use crate::model::AgentName;
 
 const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -32,14 +30,15 @@ struct CachedSummary {
 
 static SESSION_SUMMARIES: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = OnceLock::new();
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
-    pub agent: AgentName,
     pub id: String,
     pub path: String,
     pub project_path: String,
     pub title: String,
+    #[serde(default)]
+    pub description: String,
     pub started_at: Option<String>,
     pub modified_at: Option<String>,
     pub message_count: usize,
@@ -60,14 +59,8 @@ pub struct ChatMessage {
     pub timestamp: Option<String>,
 }
 
+/// Summarize `<project>/<session>.jsonl` transcripts under Claude Code's `projects/`.
 pub fn discover_sessions(sessions_root: &Path) -> Result<Vec<SessionSummary>> {
-    discover_agent_sessions(sessions_root, AgentName::Codex)
-}
-
-pub fn discover_agent_sessions(
-    sessions_root: &Path,
-    agent: AgentName,
-) -> Result<Vec<SessionSummary>> {
     if !sessions_root.is_dir() {
         return Ok(Vec::new());
     }
@@ -77,19 +70,14 @@ pub fn discover_agent_sessions(
         .map_err(|_| anyhow::anyhow!("session summary cache is unavailable"))?;
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
-    let mut entries = WalkDir::new(sessions_root)
+    let entries = WalkDir::new(sessions_root)
         .follow_links(false)
-        .follow_root_links(false);
-    if agent == AgentName::Claude {
-        entries = entries.min_depth(2).max_depth(2);
-    }
+        .follow_root_links(false)
+        .min_depth(2)
+        .max_depth(2);
     for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "could not scan {agent} sessions in {}",
-                sessions_root.display()
-            )
-        })?;
+        let entry = entry
+            .with_context(|| format!("could not scan sessions in {}", sessions_root.display()))?;
         if is_session_file(&entry) {
             let path = entry.path().to_path_buf();
             seen.insert(path.clone());
@@ -102,12 +90,8 @@ pub fn discover_agent_sessions(
                 modified_at: metadata.modified().ok(),
             };
             let summary = match cache.get(&path) {
-                Some(cached)
-                    if cached.fingerprint == fingerprint && cached.summary.agent == agent =>
-                {
-                    cached.summary.clone()
-                }
-                _ => match read_session_summary(&path, &metadata, agent) {
+                Some(cached) if cached.fingerprint == fingerprint => cached.summary.clone(),
+                _ => match read_session_summary(&path, &metadata) {
                     Ok(summary) => {
                         cache.insert(
                             path,
@@ -139,10 +123,6 @@ pub fn clear_session_cache() {
 }
 
 pub fn read_session(path: &Path) -> Result<ChatSession> {
-    read_agent_session(path, AgentName::Codex)
-}
-
-pub(crate) fn read_agent_session(path: &Path, agent: AgentName) -> Result<ChatSession> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not inspect session {}", path.display()))?;
     if metadata.len() > MAX_SESSION_BYTES {
@@ -161,26 +141,25 @@ pub(crate) fn read_agent_session(path: &Path, agent: AgentName) -> Result<ChatSe
     for record in &records {
         identity.observe(record);
     }
-    let messages = if agent == AgentName::Claude {
-        records.iter().filter_map(claude_message).collect()
-    } else {
-        parse_messages(&records)
-    };
-    let title = messages
+    let messages = records
+        .iter()
+        .filter_map(claude_message)
+        .collect::<Vec<_>>();
+    let description = messages
         .iter()
         .find(|message| message.role == "user" && !is_context_message(&message.content))
-        .map(|message| summarize(&message.content))
-        .unwrap_or_else(|| "Untitled session".to_owned());
+        .map(|message| summarize(&message.content, 240))
+        .unwrap_or_default();
     let modified_at = metadata.modified().ok().map(system_time_text);
 
     Ok(ChatSession {
         summary: SessionSummary {
-            agent,
             id: identity.id(path),
             path: path.display().to_string(),
             started_at: identity.started_at(),
-            project_path: identity.project_path,
-            title,
+            project_path: identity.project_path.clone(),
+            title: identity.title(&description),
+            description,
             modified_at,
             message_count: messages.len(),
         },
@@ -188,62 +167,52 @@ pub(crate) fn read_agent_session(path: &Path, agent: AgentName) -> Result<ChatSe
     })
 }
 
-fn read_session_summary(
-    path: &Path,
-    metadata: &fs::Metadata,
-    agent: AgentName,
-) -> Result<SessionSummary> {
+fn read_session_summary(path: &Path, metadata: &fs::Metadata) -> Result<SessionSummary> {
     let file =
         File::open(path).with_context(|| format!("could not open session {}", path.display()))?;
-    let mut identity = SessionIdentity::default();
-    let mut response_count = 0;
-    let mut response_title = None;
-    let mut event_count = 0;
-    let mut event_title = None;
+    summarize_reader(path, metadata.modified().ok(), BufReader::new(file))
+}
 
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+pub(crate) fn summarize_reader(
+    path: &Path,
+    modified: Option<SystemTime>,
+    reader: impl BufRead,
+) -> Result<SessionSummary> {
+    let mut identity = SessionIdentity::default();
+    let mut message_count = 0;
+    let mut description = None;
+
+    for line in reader.lines().map_while(Result::ok) {
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         identity.observe(&record);
-        let message = match agent {
-            AgentName::Codex => response_item_message(&record),
-            AgentName::Claude => claude_message(&record),
-        };
-        if let Some(message) = message {
-            response_count += 1;
-            remember_title(&mut response_title, &message);
-        }
-        if let Some(message) = event_message(&record) {
-            event_count += 1;
-            remember_title(&mut event_title, &message);
+        if let Some(message) = claude_message(&record) {
+            message_count += 1;
+            remember_description(&mut description, &message);
         }
     }
 
-    let (message_count, title) = if response_count > 0 {
-        (response_count, response_title)
-    } else {
-        (event_count, event_title)
-    };
+    let description = description.unwrap_or_default();
     Ok(SessionSummary {
-        agent,
         id: identity.id(path),
         path: path.display().to_string(),
         started_at: identity.started_at(),
-        project_path: identity.project_path,
-        title: title.unwrap_or_else(|| "Untitled session".to_owned()),
-        modified_at: metadata.modified().ok().map(system_time_text),
+        project_path: identity.project_path.clone(),
+        title: identity.title(&description),
+        description,
+        modified_at: modified.map(system_time_text),
         message_count,
     })
 }
 
 #[derive(Default)]
 struct SessionIdentity {
-    codex_metadata: bool,
     id: Option<String>,
     project_path: String,
-    metadata_timestamp: Option<String>,
     first_timestamp: Option<String>,
+    /// Claude Code titles, ordered by precedence: custom, generated, summary.
+    titles: [Option<String>; 3],
 }
 
 impl SessionIdentity {
@@ -252,23 +221,34 @@ impl SessionIdentity {
             .first_timestamp
             .take()
             .or_else(|| timestamp(Some(record)));
-        let (id, cwd) = if record.get("type").and_then(Value::as_str) == Some("session_meta") {
-            self.codex_metadata = true;
-            self.metadata_timestamp = timestamp(Some(record)).or(self.metadata_timestamp.take());
-            (
-                record.pointer("/payload/id"),
-                record.pointer("/payload/cwd"),
-            )
-        } else if !self.codex_metadata && record.get("sessionId").is_some() {
-            (record.get("sessionId"), record.get("cwd"))
-        } else {
-            return;
+        let title = match record.get("type").and_then(Value::as_str) {
+            Some("custom-title") => Some((0, "customTitle")),
+            Some("ai-title") => Some((1, "aiTitle")),
+            Some("summary") => Some((2, "summary")),
+            _ => None,
         };
+        if let Some((rank, field)) = title
+            && let Some(text) = record.get(field).and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            // The newest title record wins, as in Claude Code's resume picker.
+            self.titles[rank] = Some(text.trim().to_owned());
+        }
+        if record.get("sessionId").is_none() {
+            return;
+        }
         if self.id.is_none() {
-            self.id = id.and_then(Value::as_str).map(str::to_owned);
+            self.id = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
         }
         if self.project_path.is_empty() {
-            self.project_path = cwd.and_then(Value::as_str).unwrap_or_default().to_owned();
+            self.project_path = record
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
         }
     }
 
@@ -279,10 +259,16 @@ impl SessionIdentity {
             .unwrap_or_else(|| path.display().to_string())
     }
 
+    fn title(&self, description: &str) -> String {
+        self.titles
+            .iter()
+            .flatten()
+            .next()
+            .map_or_else(|| session_title(description), |title| summarize(title, 72))
+    }
+
     fn started_at(&self) -> Option<String> {
-        self.metadata_timestamp
-            .clone()
-            .or_else(|| self.first_timestamp.clone())
+        self.first_timestamp.clone()
     }
 }
 
@@ -290,6 +276,7 @@ fn claude_message(record: &Value) -> Option<ChatMessage> {
     let role = record.get("type")?.as_str()?;
     if !matches!(role, "user" | "assistant")
         || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || record.get("isMeta").and_then(Value::as_bool) == Some(true)
     {
         return None;
     }
@@ -301,9 +288,9 @@ fn claude_message(record: &Value) -> Option<ChatMessage> {
     })
 }
 
-fn remember_title(title: &mut Option<String>, message: &ChatMessage) {
+fn remember_description(title: &mut Option<String>, message: &ChatMessage) {
     if title.is_none() && message.role == "user" && !is_context_message(&message.content) {
-        *title = Some(summarize(&message.content));
+        *title = Some(summarize(&message.content, 240));
     }
 }
 
@@ -324,64 +311,12 @@ pub fn validated_session_path(sessions_root: &Path, requested: &Path) -> Result<
     Ok(path)
 }
 
-fn parse_messages(records: &[Value]) -> Vec<ChatMessage> {
-    let response_messages = records
-        .iter()
-        .filter_map(response_item_message)
-        .collect::<Vec<_>>();
-    if !response_messages.is_empty() {
-        return response_messages;
-    }
-    records.iter().filter_map(event_message).collect()
-}
-
-fn response_item_message(record: &Value) -> Option<ChatMessage> {
-    if record.get("type")?.as_str()? != "response_item"
-        || record.pointer("/payload/type")?.as_str()? != "message"
-    {
-        return None;
-    }
-    let role = record.pointer("/payload/role")?.as_str()?;
-    if !matches!(role, "user" | "assistant" | "system" | "developer") {
-        return None;
-    }
-    let content = content_text(record.pointer("/payload/content")?);
-    (!content.trim().is_empty()).then(|| ChatMessage {
-        role: role.to_owned(),
-        content,
-        timestamp: timestamp(Some(record)),
-    })
-}
-
-fn event_message(record: &Value) -> Option<ChatMessage> {
-    if record.get("type")?.as_str()? != "event_msg" {
-        return None;
-    }
-    let event_type = record.pointer("/payload/type")?.as_str()?;
-    let role = match event_type {
-        "user_message" => "user",
-        "agent_message" => "assistant",
-        _ => return None,
-    };
-    let content = record.pointer("/payload/message")?.as_str()?.trim();
-    (!content.is_empty()).then(|| ChatMessage {
-        role: role.to_owned(),
-        content: content.to_owned(),
-        timestamp: timestamp(Some(record)),
-    })
-}
-
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|part| {
-                part.get("text")
-                    .or_else(|| part.get("input_text"))
-                    .or_else(|| part.get("output_text"))
-                    .and_then(Value::as_str)
-            })
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n\n"),
         _ => String::new(),
@@ -391,15 +326,22 @@ fn content_text(content: &Value) -> String {
 fn timestamp(record: Option<&Value>) -> Option<String> {
     record?
         .get("timestamp")
-        .or_else(|| record?.pointer("/payload/timestamp"))
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
 
-fn summarize(content: &str) -> String {
+fn session_title(description: &str) -> String {
+    if description.is_empty() {
+        "Untitled session".into()
+    } else {
+        summarize(description, 72)
+    }
+}
+
+fn summarize(content: &str, limit: usize) -> String {
     let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut characters = compact.chars();
-    let title = characters.by_ref().take(72).collect::<String>();
+    let title = characters.by_ref().take(limit).collect::<String>();
     if characters.next().is_some() {
         format!("{title}…")
     } else {
@@ -409,7 +351,9 @@ fn summarize(content: &str) -> String {
 
 fn is_context_message(content: &str) -> bool {
     let content = content.trim_start();
-    content.starts_with("<environment_context") || content.starts_with("<skill")
+    ["<skill", "<command-", "<local-command-", "<system-reminder"]
+        .iter()
+        .any(|prefix| content.starts_with(prefix))
 }
 
 fn system_time_text(time: std::time::SystemTime) -> String {
@@ -426,40 +370,10 @@ fn is_session_file(entry: &walkdir::DirEntry) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_markdown_messages_without_event_duplicates() {
-        let records = vec![
-            serde_json::json!({
-                "timestamp": "2026-01-01T00:00:00Z",
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "# Hello"}]
-                }
-            }),
-            serde_json::json!({
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": "# Hello"}
-            }),
-        ];
-        assert_eq!(
-            parse_messages(&records),
-            vec![ChatMessage {
-                role: "user".to_owned(),
-                content: "# Hello".to_owned(),
-                timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
-            }]
-        );
-    }
-
-    #[test]
-    fn falls_back_to_event_messages_for_older_sessions() {
-        let records = vec![serde_json::json!({
-            "type": "event_msg",
-            "payload": {"type": "agent_message", "message": "Done **well**"}
-        })];
-        assert_eq!(parse_messages(&records)[0].role, "assistant");
+    fn claude_line(text: &str, timestamp: &str) -> String {
+        serde_json::json!({"type": "user", "sessionId": "session-id", "cwd": "/work/project",
+            "timestamp": timestamp, "message": {"content": [{"type": "text", "text": text}]}})
+        .to_string()
     }
 
     #[test]
@@ -468,32 +382,20 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("session.jsonl");
         let content = [
-            serde_json::json!({
-                "timestamp": "2026-01-01T00:00:00Z",
-                "type": "session_meta",
-                "payload": {"id": "session-id", "cwd": "/work/project"}
-            }),
-            serde_json::json!({
-                "timestamp": "2026-01-01T00:01:00Z",
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "# Build the app"}]
-                }
-            }),
-            serde_json::json!({
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": "duplicate"}
-            }),
+            claude_line("# Build the app", "2026-01-01T00:00:00Z"),
+            serde_json::json!({"type": "assistant", "sessionId": "session-id",
+                "timestamp": "2026-01-01T00:01:00Z", "isSidechain": true,
+                "message": {"content": "hidden"}})
+            .to_string(),
         ]
-        .map(|record| record.to_string())
         .join("\n");
         fs::write(&path, content).unwrap();
 
         let full = read_session(&path).unwrap().summary;
-        let streamed =
-            read_session_summary(&path, &fs::metadata(&path).unwrap(), AgentName::Codex).unwrap();
+        let streamed = read_session_summary(&path, &fs::metadata(&path).unwrap()).unwrap();
+        assert_eq!(full.id, "session-id");
+        assert_eq!(full.project_path, "/work/project");
+        assert_eq!(full.message_count, 1);
         assert_eq!(streamed.id, full.id);
         assert_eq!(streamed.project_path, full.project_path);
         assert_eq!(streamed.title, full.title);
@@ -502,21 +404,56 @@ mod tests {
     }
 
     #[test]
+    fn claude_titles_prefer_custom_then_generated_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("session.jsonl");
+        let record = |value: serde_json::Value| value.to_string();
+        let mut lines = vec![
+            record(
+                serde_json::json!({"type": "user", "sessionId": "s", "cwd": "/work", "isMeta": true,
+                "message": {"content": "<local-command-caveat>ignored</local-command-caveat>"}}),
+            ),
+            record(
+                serde_json::json!({"type": "user", "sessionId": "s", "cwd": "/work",
+                "message": {"content": "<command-name>/config</command-name>"}}),
+            ),
+            record(
+                serde_json::json!({"type": "user", "sessionId": "s", "cwd": "/work",
+                "message": {"content": "Fix the login page"}}),
+            ),
+        ];
+        fs::write(&path, lines.join("\n")).unwrap();
+        let summary = read_session(&path).unwrap().summary;
+        assert_eq!(summary.title, "Fix the login page");
+        assert_eq!(summary.message_count, 2);
+
+        lines.push(record(
+            serde_json::json!({"type": "ai-title", "aiTitle": "Login fix", "sessionId": "s"}),
+        ));
+        fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(read_session(&path).unwrap().summary.title, "Login fix");
+
+        lines.push(record(
+            serde_json::json!({"type": "custom-title", "customTitle": "Mine", "sessionId": "s"}),
+        ));
+        lines.push(record(
+            serde_json::json!({"type": "ai-title", "aiTitle": "Later", "sessionId": "s"}),
+        ));
+        fs::write(&path, lines.join("\n")).unwrap();
+        let file = File::open(&path).unwrap();
+        let streamed = summarize_reader(&path, None, BufReader::new(file)).unwrap();
+        assert_eq!(streamed.title, "Mine");
+        assert_eq!(streamed.description, "Fix the login page");
+    }
+
+    #[test]
     fn discovery_reloads_a_changed_session() {
         clear_session_cache();
         let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("session.jsonl");
-        let message = |text: &str| {
-            serde_json::json!({
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}]
-                }
-            })
-            .to_string()
-        };
+        let project = temporary.path().join("-work-project");
+        fs::create_dir(&project).unwrap();
+        let path = project.join("session.jsonl");
+        let message = |text: &str| claude_line(text, "2026-01-01T00:00:00Z");
         fs::write(&path, message("first")).unwrap();
         assert_eq!(
             discover_sessions(temporary.path()).unwrap()[0].message_count,

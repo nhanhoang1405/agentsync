@@ -1,7 +1,9 @@
 //! Claude Code filesystem conventions.
 
 use std::{
-    env,
+    cell::RefCell,
+    collections::HashMap,
+    env, fs,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -10,14 +12,14 @@ use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
 
 use super::{
-    AgentAdapter, Discovery, WriteOutcome,
-    codex::{
+    Discovery, WriteOutcome,
+    files::{
         collect_file, collect_tree, latest_history_timestamp, path_is_within,
         reject_symlink_ancestors, session_cwd, write_file,
     },
 };
 use crate::model::{
-    AgentName, RemoteResource, ResourceKind, ResourceSelection, Scope, SyncContext,
+    LocalResource, RemoteResource, ResourceKind, ResourceSelection, Scope, SyncContext,
     validate_relative_path,
 };
 
@@ -38,21 +40,63 @@ impl ClaudeAdapter {
     }
 }
 
-impl AgentAdapter for ClaudeAdapter {
-    fn name(&self) -> AgentName {
-        AgentName::Claude
+impl ClaudeAdapter {
+    /// Claude Code keys transcripts by an encoded working directory, so a
+    /// transcript from another device belongs in this checkout's directory.
+    fn session_destination(&self, context: &SyncContext, directory: &str, rest: &str) -> PathBuf {
+        let projects = self.home.join("projects");
+        let original = projects.join(directory);
+        if original.is_dir() {
+            return original.join(rest);
+        }
+        let session = rest.split('/').next().unwrap_or(rest);
+        let session = session.strip_suffix(".jsonl").unwrap_or(session);
+        if let Ok(entries) = fs::read_dir(&projects) {
+            for entry in entries.flatten() {
+                let candidate = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && (candidate.join(format!("{session}.jsonl")).is_file()
+                        || candidate.join(session).is_dir())
+                {
+                    return candidate.join(rest);
+                }
+            }
+        }
+        if context.scope == Scope::Project
+            && let Some(local) = self.local_project_directory(&context.project_root)
+        {
+            return projects.join(local).join(rest);
+        }
+        original.join(rest)
     }
 
-    fn home(&self) -> &Path {
+    fn local_project_directory(&self, root: &Path) -> Option<String> {
+        let name = project_directory_name(root);
+        if name.len() <= MAX_DIRECTORY_NAME {
+            return Some(name);
+        }
+        // Claude Code shortens long names with a hash suffix; reuse an existing one.
+        let prefix = format!("{}-", &name[..MAX_DIRECTORY_NAME]);
+        fs::read_dir(self.home.join("projects"))
+            .ok()?
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|candidate| candidate.starts_with(&prefix))
+    }
+}
+
+impl ClaudeAdapter {
+    pub fn home(&self) -> &Path {
         &self.home
     }
 
-    fn known_project_roots(&self) -> Result<Vec<PathBuf>> {
+    /// Return existing project roots recorded in transcripts, plus the current directory.
+    pub fn known_project_roots(&self) -> Result<Vec<PathBuf>> {
+        let mut candidates = Vec::from_iter(env::current_dir().ok());
         let root = self.home.join("projects");
         if !root.is_dir() {
-            return Ok(Vec::new());
+            return Ok(super::project_roots(candidates));
         }
-        let mut candidates = Vec::new();
         for entry in walkdir::WalkDir::new(&root)
             .min_depth(2)
             .max_depth(2)
@@ -70,21 +114,25 @@ impl AgentAdapter for ClaudeAdapter {
         Ok(super::project_roots(candidates))
     }
 
-    fn discover(&self, context: &SyncContext, selection: ResourceSelection) -> Result<Discovery> {
+    pub fn discover(
+        &self,
+        context: &SyncContext,
+        selection: ResourceSelection,
+    ) -> Result<Discovery> {
         let mut discovery = Discovery::default();
         if selection.includes(ResourceKind::Skills) {
-            let (root, directory, archive) = match context.scope {
-                Scope::Global => (&self.home, "skills", "skills"),
-                Scope::Project => (&context.project_root, ".claude/skills", ".agents/skills"),
+            let (root, archive) = match context.scope {
+                Scope::Global => (&self.home, "skills"),
+                Scope::Project => (&context.project_root, ".claude/skills"),
             };
-            let directory = root.join(directory);
+            let directory = root.join(archive);
             reject_symlink_ancestors(root, &directory)?;
             collect_tree(
                 &directory,
                 Path::new(archive),
                 ResourceKind::Skills,
                 &mut discovery,
-                |entry| entry.file_name() != ".system",
+                |entry| entry.depth() != 1 || !is_managed_skill_directory(entry.file_name()),
                 |_| true,
             )?;
         }
@@ -103,61 +151,78 @@ impl AgentAdapter for ClaudeAdapter {
                 )?;
             }
             let projects = self.home.join("projects");
+            let local_directory = project_directory_name(&context.project_root);
+            let owners = RefCell::new(HashMap::<PathBuf, bool>::new());
             collect_tree(
                 &projects,
                 Path::new("claude/projects"),
                 ResourceKind::Histories,
                 &mut discovery,
-                |entry| entry.depth() <= 1,
+                |entry| match entry.depth() {
+                    0 | 1 => true,
+                    2 => entry.file_name().to_str().is_some_and(is_session_id),
+                    3 => is_companion_directory(entry.file_name()),
+                    _ => false,
+                },
                 |path| {
-                    is_jsonl(path)
-                        && path.parent() != Some(&projects)
-                        && (context.scope == Scope::Global
-                            || session_cwd(path)
-                                .is_some_and(|cwd| path_is_within(&cwd, &context.project_root)))
+                    let Some(session) = session_file(&projects, path) else {
+                        return false;
+                    };
+                    context.scope == Scope::Global
+                        || *owners
+                            .borrow_mut()
+                            .entry(session.clone())
+                            .or_insert_with(|| {
+                                session.parent().and_then(Path::file_name)
+                                    == Some(std::ffi::OsStr::new(&local_directory))
+                                    || session_cwd(&session).is_some_and(|cwd| {
+                                        path_is_within(&cwd, &context.project_root)
+                                    })
+                            })
                 },
             )?;
         }
         Ok(discovery)
     }
 
-    fn destination(&self, context: &SyncContext, resource: &RemoteResource) -> Result<PathBuf> {
+    pub fn destination(&self, context: &SyncContext, resource: &RemoteResource) -> Result<PathBuf> {
         validate_relative_path(&resource.path)?;
         match (context.scope, resource.kind) {
             (Scope::Global, ResourceKind::Skills)
                 if resource.path.starts_with("skills/")
-                    && !resource.path.starts_with("skills/.system/") =>
+                    && !resource
+                        .path
+                        .split('/')
+                        .nth(1)
+                        .is_some_and(is_managed_skill_directory) =>
             {
                 Ok(self.home.join(&resource.path))
             }
-            (Scope::Project, ResourceKind::Skills) => {
-                let suffix = resource
-                    .path
-                    .strip_prefix(".agents/skills/")
-                    .or_else(|| resource.path.strip_prefix(".codex/skills/"))
-                    .context("invalid Claude project skill path")?;
-                Ok(context.project_root.join(".claude/skills").join(suffix))
+            (Scope::Project, ResourceKind::Skills)
+                if resource.path.starts_with(".claude/skills/") =>
+            {
+                Ok(context.project_root.join(&resource.path))
             }
             (scope, ResourceKind::Histories) => {
                 let relative = resource
                     .path
                     .strip_prefix("claude/")
                     .context("invalid Claude history path")?;
-                let path = Path::new(relative);
-                if (scope == Scope::Global && relative == "history.jsonl")
-                    || (relative.starts_with("projects/")
-                        && path.components().count() == 3
-                        && is_jsonl(path))
-                {
-                    return Ok(self.home.join(path));
+                if scope == Scope::Global && relative == "history.jsonl" {
+                    return Ok(self.home.join(relative));
                 }
-                bail!("invalid Claude history path");
+                let (directory, rest) = relative
+                    .strip_prefix("projects/")
+                    .and_then(|path| path.split_once('/'))
+                    .filter(|(_, rest)| valid_session_path(rest))
+                    .context("invalid Claude history path")?;
+                Ok(self.session_destination(context, directory, rest))
             }
             _ => bail!("invalid Claude resource path"),
         }
     }
 
-    fn desired_modified_at(&self, resource: &RemoteResource) -> Option<SystemTime> {
+    fn desired_modified_at(resource: &RemoteResource) -> Option<SystemTime> {
         resource.modified_at.or_else(|| {
             (resource.kind == ResourceKind::Histories)
                 .then(|| latest_history_timestamp(&resource.content))
@@ -165,18 +230,303 @@ impl AgentAdapter for ClaudeAdapter {
         })
     }
 
-    fn write(&self, context: &SyncContext, resource: &RemoteResource) -> Result<WriteOutcome> {
+    pub fn write(&self, context: &SyncContext, resource: &RemoteResource) -> Result<WriteOutcome> {
         let root = match (context.scope, resource.kind) {
             (Scope::Project, ResourceKind::Skills) => &context.project_root,
             _ => &self.home,
         };
         let destination = self.destination(context, resource)?;
         reject_symlink_ancestors(root, &destination)?;
-        write_file(&destination, resource, self.desired_modified_at(resource))
+        write_file(&destination, resource, Self::desired_modified_at(resource))
     }
+
+    /// A restored transcript can retain the working directory of its source device.
+    /// Inspect its native destination even if project discovery skipped that directory.
+    pub fn existing_history(
+        &self,
+        context: &SyncContext,
+        resource: &RemoteResource,
+    ) -> Result<Option<LocalResource>> {
+        let path = self.destination(context, resource)?;
+        reject_symlink_ancestors(&self.home, &path)?;
+        match fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let mut found = Discovery::default();
+        collect_file(&path, resource.path.clone(), resource.kind, &mut found)?;
+        if let Some(warning) = found.warnings.first() {
+            bail!("{warning}");
+        }
+        Ok(found.resources.pop())
+    }
+}
+
+const MAX_DIRECTORY_NAME: usize = 200;
+const COMPANION_DIRECTORIES: [&str; 2] = ["subagents", "tool-results"];
+
+/// Encode a working directory the way Claude Code names `projects/` entries.
+pub(crate) fn project_directory_name(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .flat_map(|character| {
+            let count = if character.is_ascii_alphanumeric() {
+                0
+            } else {
+                character.len_utf16()
+            };
+            std::iter::repeat_n('-', count)
+                .chain(character.is_ascii_alphanumeric().then_some(character))
+        })
+        .collect()
+}
+
+/// Global skill folders that Claude Code manages itself: `.system` holds bundled
+/// skills and `synced` mirrors the account's claude.ai skills on every start.
+fn is_managed_skill_directory(name: impl AsRef<std::ffi::OsStr>) -> bool {
+    matches!(name.as_ref().to_str(), Some(".system" | "synced"))
+}
+
+fn is_session_id(name: &str) -> bool {
+    name.len() == 36
+        && name
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+}
+
+fn is_companion_directory(name: &std::ffi::OsStr) -> bool {
+    COMPANION_DIRECTORIES
+        .iter()
+        .any(|directory| name == *directory)
+}
+
+/// Accept `<session>.jsonl` and files in `<session>/subagents` or `<session>/tool-results`.
+fn valid_session_path(rest: &str) -> bool {
+    let parts = rest.split('/').collect::<Vec<_>>();
+    match parts.as_slice() {
+        [file] => is_jsonl(Path::new(file)),
+        [session, directory, file] => {
+            is_session_id(session) && COMPANION_DIRECTORIES.contains(directory) && !file.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Return the main transcript that owns a discovered transcript or companion file.
+fn session_file(projects: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(projects).ok()?;
+    let rest =
+        crate::agent::archive_path(relative.components().skip(1).collect::<PathBuf>().as_path())
+            .ok()?;
+    if !valid_session_path(&rest) {
+        return None;
+    }
+    let directory = projects.join(relative.components().next()?);
+    Some(match rest.split_once('/') {
+        Some((session, _)) => directory.join(format!("{session}.jsonl")),
+        None => path.to_path_buf(),
+    })
 }
 
 pub(crate) fn is_jsonl(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "jsonl")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Visibility, sha256};
+
+    const SESSION: &str = "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21";
+
+    fn remote(path: &str, content: &[u8]) -> RemoteResource {
+        RemoteResource {
+            kind: ResourceKind::Histories,
+            path: path.to_owned(),
+            content: content.to_vec(),
+            sha256: sha256(content),
+            visibility: Visibility::Private,
+            author_email: "author@example.com".to_owned(),
+            sync_version: 1,
+            modified_at: None,
+        }
+    }
+
+    fn project(root: &Path) -> SyncContext {
+        SyncContext {
+            scope: Scope::Project,
+            project_root: root.to_path_buf(),
+            project_key: "git-test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn claude_managed_skill_folders_are_not_synced() {
+        let temporary = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter {
+            home: temporary.path().join("claude"),
+        };
+        for path in [
+            "skills/mine/SKILL.md",
+            "skills/mine/synced/notes.md",
+            "skills/synced/bucket/pdf/SKILL.md",
+            "skills/.system/bundled/SKILL.md",
+        ] {
+            let file = adapter.home.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "skill").unwrap();
+        }
+        let global = SyncContext {
+            scope: Scope::Global,
+            ..project(temporary.path())
+        };
+
+        let mut paths = adapter
+            .discover(&global, ResourceSelection::Skills)
+            .unwrap()
+            .resources
+            .into_iter()
+            .map(|resource| resource.path)
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["skills/mine/SKILL.md", "skills/mine/synced/notes.md"]
+        );
+
+        let skill = |path: &str| RemoteResource {
+            kind: ResourceKind::Skills,
+            ..remote(path, b"skill")
+        };
+        assert!(
+            adapter
+                .destination(&global, &skill("skills/synced/bucket/pdf/SKILL.md"))
+                .is_err()
+        );
+        assert!(
+            adapter
+                .destination(&global, &skill("skills/mine/synced/notes.md"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn directory_names_match_claude_code_encoding() {
+        assert_eq!(
+            project_directory_name(Path::new("/home/me/Projects/agent.sync")),
+            "-home-me-Projects-agent-sync"
+        );
+        assert_eq!(
+            project_directory_name(Path::new(r"C:\Users\me\app")),
+            "C--Users-me-app"
+        );
+    }
+
+    #[test]
+    fn transcripts_from_another_checkout_restore_into_the_local_project_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let checkout = temporary.path().join("work/app");
+        fs::create_dir_all(&checkout).unwrap();
+        let adapter = ClaudeAdapter {
+            home: temporary.path().join("claude"),
+        };
+        let context = project(&checkout);
+        let local = project_directory_name(&checkout);
+        let foreign = "-Users-other-code-app";
+        let session = format!("claude/projects/{foreign}/{SESSION}.jsonl");
+        let companion = format!("claude/projects/{foreign}/{SESSION}/tool-results/a.txt");
+        let subagent = format!("claude/projects/{foreign}/{SESSION}/subagents/agent-1.jsonl");
+        let line = serde_json::json!({"type": "user", "sessionId": SESSION, "cwd": "/Users/other/code/app",
+            "message": {"content": "hello"}})
+        .to_string();
+        for (path, content) in [
+            (&session, line.as_bytes()),
+            (&companion, b"tool output".as_slice()),
+            (&subagent, line.as_bytes()),
+        ] {
+            adapter.write(&context, &remote(path, content)).unwrap();
+        }
+        let directory = adapter.home.join("projects").join(&local);
+        assert!(directory.join(format!("{SESSION}.jsonl")).is_file());
+        assert!(directory.join(SESSION).join("tool-results/a.txt").is_file());
+        assert!(!adapter.home.join("projects").join(foreign).exists());
+
+        // The global pass reuses the remapped directory instead of creating a copy.
+        let global = SyncContext {
+            scope: Scope::Global,
+            ..context.clone()
+        };
+        assert_eq!(
+            adapter
+                .destination(&global, &remote(&session, b""))
+                .unwrap(),
+            directory.join(format!("{SESSION}.jsonl"))
+        );
+        let existing = adapter
+            .existing_history(&context, &remote(&companion, b""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing.path, companion);
+
+        // Project discovery owns files in its directory even with a foreign cwd.
+        let found = adapter
+            .discover(&context, ResourceSelection::Histories)
+            .unwrap()
+            .resources;
+        let mut paths = found.iter().map(|r| r.path.as_str()).collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                format!("claude/projects/{local}/{SESSION}.jsonl"),
+                format!("claude/projects/{local}/{SESSION}/subagents/agent-1.jsonl"),
+                format!("claude/projects/{local}/{SESSION}/tool-results/a.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_original_directories_are_kept_and_other_folders_are_ignored() {
+        let temporary = tempfile::tempdir().unwrap();
+        let checkout = temporary.path().join("app");
+        let adapter = ClaudeAdapter {
+            home: temporary.path().join("claude"),
+        };
+        let original = adapter.home.join("projects/original");
+        fs::create_dir_all(original.join("memory")).unwrap();
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(original.join("memory/MEMORY.md"), "notes").unwrap();
+        let path = format!("claude/projects/original/{SESSION}.jsonl");
+        assert_eq!(
+            adapter
+                .destination(&project(&checkout), &remote(&path, b""))
+                .unwrap(),
+            original.join(format!("{SESSION}.jsonl"))
+        );
+        for invalid in [
+            "claude/projects/original/memory/MEMORY.md",
+            "claude/projects/original/not-a-session/subagents/a.jsonl",
+            "claude/projects/../escape.jsonl",
+        ] {
+            assert!(
+                adapter
+                    .destination(&project(&checkout), &remote(invalid, b""))
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+        let global = SyncContext {
+            scope: Scope::Global,
+            ..project(&checkout)
+        };
+        assert!(
+            adapter
+                .discover(&global, ResourceSelection::Histories)
+                .unwrap()
+                .resources
+                .is_empty()
+        );
+    }
 }

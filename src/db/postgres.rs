@@ -8,7 +8,7 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::model::{
-    AgentName, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
     SyncContext, Visibility, parse_kind, parse_visibility, skill_name,
 };
 
@@ -46,9 +46,9 @@ impl PostgresDatabase {
         if connection.get_connect_timeout().is_none() {
             connection.connect_timeout(std::time::Duration::from_secs(10));
         }
-        let client = connection.connect(connector).context(
-            "could not connect to Postgres; check the URL and network. For an UnknownIssuer TLS error, install your CA certificate in the operating system trust store",
-        )?;
+        let client = connection
+            .connect(connector)
+            .context("could not connect to Postgres; check the URL and network")?;
         Ok(Self { client })
     }
 
@@ -58,6 +58,8 @@ impl PostgresDatabase {
             TIMESTAMP_MIGRATION,
             VERSION_MIGRATION,
             SKILL_VERSION_MIGRATION,
+            include_str!("../../migrations/0005_history_projects.sql"),
+            include_str!("../../migrations/0006_removed_resources.sql"),
         ] {
             self.client
                 .batch_execute(migration)
@@ -109,14 +111,149 @@ impl PostgresDatabase {
     pub fn push_with_visibility(
         &mut self,
         author_email: &str,
-        agent: AgentName,
+        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
-        let mut transaction = self
+        self.command("BEGIN")?;
+        let result = self.write_batch(author_email, agent, context, resources);
+        if result.is_ok() {
+            self.command("COMMIT")?;
+        } else {
+            self.command("ROLLBACK")?;
+        }
+        result
+    }
+    pub fn begin_sync(&mut self) -> Result<()> {
+        self.command("BEGIN ISOLATION LEVEL SERIALIZABLE")
+    }
+    pub fn record_project(&mut self, author: &str, key: &str, name: &str) -> Result<()> {
+        self.client.execute("INSERT INTO agentsync_session_projects(author_email,project_key,name) VALUES ($1,$2,$3) ON CONFLICT(author_email,project_key) DO NOTHING",&[&author,&key,&name])?;
+        Ok(())
+    }
+    pub fn projects(&mut self, viewer: &str) -> Result<Vec<super::ProjectRow>> {
+        Ok(self
             .client
-            .transaction()
-            .context("could not start upload")?;
+            .query(&super::HISTORY_PROJECTS.replace('?', "$1"), &[&viewer])?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+            .collect())
+    }
+    pub fn set_project_public(&mut self, author: &str, key: &str, public: bool) -> Result<()> {
+        let sql = if public {
+            "INSERT INTO agentsync_public_projects(author_email,project_key) VALUES ($1,$2) ON CONFLICT(author_email,project_key) DO NOTHING"
+        } else {
+            "DELETE FROM agentsync_public_projects WHERE author_email=$1 AND project_key=$2"
+        };
+        self.client.execute(sql, &[&author, &key])?;
+        Ok(())
+    }
+    pub fn resource_paths(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<super::ResourceLocation>> {
+        self.client
+            .query(
+                "SELECT scope, project_key, path FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind=$3",
+                &[&author, &agent.as_str(), &kind.as_str()],
+            )?
+            .iter()
+            .map(|row| Ok((parse_scope(row.get(0))?, row.get(1), row.get(2))))
+            .collect()
+    }
+    pub fn delete_resources(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+        rows: &[super::ResourceLocation],
+    ) -> Result<usize> {
+        let statement = self.client.prepare(
+            "DELETE FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind=$3 AND scope=$4 AND project_key=$5 AND path=$6",
+        )?;
+        let mut deleted = 0;
+        for (scope, key, path) in rows {
+            crate::operation::check()?;
+            deleted += self.client.execute(
+                &statement,
+                &[
+                    &author,
+                    &agent.as_str(),
+                    &kind.as_str(),
+                    &scope.as_str(),
+                    key,
+                    path,
+                ],
+            )?;
+        }
+        Ok(usize::try_from(deleted)?)
+    }
+    pub fn delete_skill_versions(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        scope: Scope,
+        key: &str,
+        name: &str,
+    ) -> Result<()> {
+        self.client.execute(
+            "DELETE FROM agentsync_skill_versions WHERE author_email=$1 AND agent=$2 AND scope=$3 AND project_key=$4 AND skill_name=$5",
+            &[&author, &agent.as_str(), &scope.as_str(), &key, &name],
+        )?;
+        Ok(())
+    }
+    pub fn forget_project(&mut self, author: &str, key: &str) -> Result<()> {
+        for table in ["agentsync_session_projects", "agentsync_public_projects"] {
+            self.client.execute(
+                &format!("DELETE FROM {table} WHERE author_email=$1 AND project_key=$2"),
+                &[&author, &key],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn record_removals(
+        &mut self,
+        author: &str,
+        kind: ResourceKind,
+        names: &[(String, String)],
+        removed_at: i64,
+    ) -> Result<()> {
+        let statement = self.client.prepare(
+            "INSERT INTO agentsync_removed_resources(author_email,kind,project_key,name,removed_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(author_email,kind,project_key,name) DO UPDATE SET removed_at=excluded.removed_at",
+        )?;
+        for (key, name) in names {
+            self.client.execute(
+                &statement,
+                &[&author, &kind.as_str(), key, name, &removed_at],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn removals(&mut self, author: &str) -> Result<Vec<super::RemovalRow>> {
+        Ok(self
+            .client
+            .query(
+                "SELECT kind, project_key, name, removed_at FROM agentsync_removed_resources WHERE author_email=$1",
+                &[&author],
+            )?
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect())
+    }
+    pub fn command(&mut self, sql: &str) -> Result<()> {
+        self.client.batch_execute(sql)?;
+        Ok(())
+    }
+    pub fn write_batch(
+        &mut self,
+        author_email: &str,
+        agent: Archive,
+        context: &SyncContext,
+        resources: &[(&LocalResource, Visibility)],
+    ) -> Result<usize> {
+        let transaction = &mut self.client;
         let mut skills = BTreeSet::new();
         for (resource, _) in resources {
             if resource.kind == ResourceKind::Skills {
@@ -136,6 +273,7 @@ impl PostgresDatabase {
                 .context("could not lock the skill version sequence")?;
         }
         for (resource, requested_visibility) in resources {
+            crate::operation::check()?;
             let visibility = visibility_for(resource.kind, *requested_visibility);
             transaction
                 .execute(
@@ -200,7 +338,6 @@ impl PostgresDatabase {
                 &[&version, &ids],
             )?;
         }
-        transaction.commit().context("could not commit upload")?;
         Ok(resources.len())
     }
 
@@ -208,7 +345,7 @@ impl PostgresDatabase {
         &mut self,
         viewer_email: &str,
         author_email: &str,
-        agent: AgentName,
+        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
     ) -> Result<Vec<RemoteResource>> {
@@ -254,7 +391,7 @@ impl PostgresDatabase {
 
     /// Return every skill file visible to the current user, including content
     /// needed by the terminal skill reader.
-    pub fn skills(&mut self, viewer_email: &str, agent: AgentName) -> Result<Vec<StoredResource>> {
+    pub fn skills(&mut self, viewer_email: &str, agent: Archive) -> Result<Vec<StoredResource>> {
         let rows = self
             .client
             .query(
@@ -315,7 +452,7 @@ impl PostgresDatabase {
                 ORDER BY updated_at DESC, author_email, path
                 "#,
                 &[
-                    &filter.agent.as_str(),
+                    &filter.archive.as_str(),
                     &filter.viewer_email,
                     &filter.scope.map(Scope::as_str),
                     &filter.kind.map(ResourceKind::as_str),
@@ -359,6 +496,14 @@ impl PostgresDatabase {
             row.get::<_, &str>(0),
             row.get::<_, &str>(1)
         ))
+    }
+}
+
+fn parse_scope(value: &str) -> Result<Scope> {
+    match value {
+        "global" => Ok(Scope::Global),
+        "project" => Ok(Scope::Project),
+        _ => anyhow::bail!("invalid stored scope `{value}`"),
     }
 }
 

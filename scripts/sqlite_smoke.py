@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -22,7 +23,7 @@ def main():
         home, project, skill, session = fixture(directory)
         archive = Path(directory) / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(Path(directory) / "claude"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -46,7 +47,7 @@ def main():
         sync()
         assert session.is_file()
         # A relative URL saved by the TUI must still target the same archive in another cwd.
-        with TuiSession(BINARY, env={"CODEX_HOME": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")
@@ -63,6 +64,16 @@ def main():
             result = subprocess.check_output([BINARY, "sync-all"], env=saved_env, cwd=directory, text=True)
             # Changing cwd may discover an additional local project history scope.
             assert "Uploaded: 0" in result or "Uploaded: 1" in result, result
+            # F2 replaces the saved connection and refreshes against the new archive.
+            s.send(b"\x1bOQ")
+            s.wait_for("Edit or replace the URL")
+            s.send(b"\x01\x7f")
+            s.paste(f"sqlite://{Path(directory) / 'switched.db'}")
+            s.send(b"\r")
+            s.wait_for("Connected to sqlite://", timeout=20)
+            switched = tomllib.loads(saved.read_text())["database_url"]
+            assert "/switched.db?" in switched, switched
+            assert (Path(directory) / "switched.db").exists()
             s.send(b"\x11")
             s.wait_exit()
         # Hash checks also apply to the new storage backend.
@@ -72,34 +83,40 @@ def main():
         failed = subprocess.run([BINARY, "sync-all"], env=env, cwd=project, text=True, capture_output=True)
         assert failed.returncode != 0 and "integrity check" in failed.stderr
         assert not (skill / "helper.txt").exists()
-    cross_agent()
-    print("SQLite smoke passed: sync, archive integrity, Claude/Codex sharing, detached worker")
+    cross_device()
+    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, detached worker")
 
 
-def cross_agent():
-    with tempfile.TemporaryDirectory(prefix="agentsync-cross-agent-") as directory:
+def cross_device():
+    with tempfile.TemporaryDirectory(prefix="agentsync-cross-device-") as directory:
         root = Path(directory)
         source = root / "source"
-        codex, project, _, codex_session = fixture(source)
+        claude, project, _, fixture_session = fixture(source)
         git_config = '[remote "origin"]\nurl = https://example.com/team/shared.git\n'
         subprocess.run(["git", "init", "--quiet", project], check=True)
         (project / ".git/config").write_text(git_config)
-        claude = source / "claude"
         claude_skill = claude / "skills/claude-skill/SKILL.md"
         claude_skill.parent.mkdir(parents=True)
         claude_skill.write_text("# Claude skill")
         scoped_skill = project / ".claude/skills/scoped/SKILL.md"
         scoped_skill.parent.mkdir(parents=True)
         scoped_skill.write_text("# Claude project skill")
-        legacy_skill = project / ".codex/skills/legacy/SKILL.md"
-        legacy_skill.parent.mkdir(parents=True)
-        legacy_skill.write_text("# Existing Codex project skill")
-        claude_session = claude / "projects/original-checkout/shared.jsonl"
+        session_id = "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21"
+        claude_session = claude / f"projects/original-checkout/{session_id}.jsonl"
         claude_session.parent.mkdir(parents=True)
+        companions = {
+            f"{session_id}/tool-results/output.txt": "large tool output\n",
+            f"{session_id}/subagents/agent-1.jsonl": json.dumps({"type": "user", "isSidechain": True}) + "\n",
+        }
+        for relative, text in companions.items():
+            (claude_session.parent / relative).parent.mkdir(parents=True, exist_ok=True)
+            (claude_session.parent / relative).write_text(text)
+        (claude_session.parent / "memory").mkdir()
+        (claude_session.parent / "memory/MEMORY.md").write_text("not a session\n")
         messages = [
-            {"type": "user", "sessionId": "shared", "cwd": str(project),
+            {"type": "user", "sessionId": session_id, "cwd": str(project),
              "timestamp": "2026-01-01T00:01:00Z", "message": {"content": "Claude fixture conversation"}},
-            {"type": "assistant", "sessionId": "shared", "cwd": str(project),
+            {"type": "assistant", "sessionId": session_id, "cwd": str(project),
              "timestamp": "2026-01-01T00:01:03Z",
              "message": {"content": [{"type": "thinking", "thinking": "hidden"},
                                      {"type": "text", "text": "Claude fixture answer"}]}},
@@ -107,32 +124,28 @@ def cross_agent():
         claude_session.write_text("".join(json.dumps(row) + "\n" for row in messages))
         archive = root / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CODEX_HOME": str(codex), "CLAUDE_CONFIG_DIR": str(claude),
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude),
                "XDG_CONFIG_HOME": str(source / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def command(*args, cwd=project, command_env=env):
             return subprocess.check_output([BINARY, *args], env=command_env, cwd=cwd, text=True)
 
-        assert "Uploaded: 10" in command("sync-all")
-        assert (codex / "skills/claude-skill/SKILL.md").read_text() == "# Claude skill"
-        assert (claude / "skills/sample/SKILL.md").is_file()
-        assert (project / ".agents/skills/scoped/SKILL.md").is_file()
-        assert (project / ".claude/skills/project-skill/SKILL.md").is_file()
+        # 3 global and 2 project skill files; 4 transcript files in each of the global and project scopes.
+        assert "Uploaded: 13" in command("sync-all")
         assert "Uploaded: 0 | Downloaded: 0" in command("sync-all")
-        claude_legacy = project / ".claude/skills/legacy/SKILL.md"
-        assert claude_legacy.read_bytes() == legacy_skill.read_bytes()
-        claude_legacy.write_text("# Edited in Claude")
+        scoped_skill.write_text("# Edited in Claude")
         stamp = time.time() + 10
-        os.utime(claude_legacy, (stamp, stamp))
+        os.utime(scoped_skill, (stamp, stamp))
         assert "Uploaded: 1" in command("sync-all")
-        assert legacy_skill.read_text() == "# Edited in Claude"
         with sqlite3.connect(archive) as db:
-            histories = db.execute("SELECT agent, path, visibility FROM agentsync_resources WHERE kind='histories'").fetchall()
-            assert histories.count(("claude", "claude/projects/original-checkout/shared.jsonl", "private")) == 2
-            assert histories.count(("codex", "sessions/fixture.jsonl", "private")) == 2
-
-            assert db.execute("SELECT path FROM agentsync_resources WHERE path LIKE '%/legacy/SKILL.md'").fetchall() == [
-                (".codex/skills/legacy/SKILL.md",),
+            assert {agent for (agent,) in db.execute("SELECT DISTINCT agent FROM agentsync_resources WHERE kind='histories'")} == {"claude"}
+            histories = db.execute("SELECT path, visibility FROM agentsync_resources WHERE kind='histories'").fetchall()
+            assert histories.count((f"claude/projects/original-checkout/{session_id}.jsonl", "private")) == 2
+            for relative in companions:
+                assert histories.count((f"claude/projects/original-checkout/{relative}", "private")) == 2
+            assert not any("memory" in path for path, _ in histories)
+            assert db.execute("SELECT path FROM agentsync_resources WHERE path LIKE '%/scoped/SKILL.md'").fetchall() == [
+                (".claude/skills/scoped/SKILL.md",),
             ]
 
         project.rename(source / "old-checkout")
@@ -141,10 +154,9 @@ def cross_agent():
         (checkout / ".git").mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", checkout], check=True)
         (checkout / ".git/config").write_text(git_config)
-        dest_codex, dest_claude = destination / "codex", destination / "claude"
-        dest_codex.mkdir()
+        dest_claude = destination / "claude"
         dest_claude.mkdir()
-        dest_env = {**env, "CODEX_HOME": str(dest_codex), "CLAUDE_CONFIG_DIR": str(dest_claude),
+        dest_env = {**env, "CLAUDE_CONFIG_DIR": str(dest_claude),
                     "AGENTSYNC_BACKGROUND": "on", "AGENTSYNC_CLIPBOARD": "internal"}
 
         with TuiSession(BINARY, env=dest_env, cwd=checkout) as session:
@@ -152,18 +164,36 @@ def cross_agent():
             session.wait_for("0 items")
             session.send(b"\x13")
             session.wait_for("Uploaded: 0", timeout=20)
-            assert (dest_codex / "sessions/fixture.jsonl").read_bytes() == codex_session.read_bytes()
-            synced_claude = dest_claude / claude_session.relative_to(claude)
-            assert synced_claude.read_bytes() == claude_session.read_bytes()
-            assert (checkout / ".claude/skills/scoped/SKILL.md").is_file()
-            assert (checkout / ".agents/skills/legacy/SKILL.md").read_text() == "# Edited in Claude"
-            session.send(b"\x1b3")
-            session.wait_for("renamed-checkout (2 chats)")
-            session.send(b"\r")
-            session.wait_for("[claude] Claude fixture conversation")
-            session.wait_for("[codex] Fixture conversation")
-            session.send(b"\r")
-            session.wait_for("Claude fixture answer")
+            # Claude Code resumes by working directory, so restore into this checkout's folder.
+            local_folder = dest_claude / "projects" / re.sub("[^a-zA-Z0-9]", "-", str(checkout.resolve()))
+            assert (local_folder / claude_session.name).read_bytes() == claude_session.read_bytes()
+            assert (local_folder / fixture_session.name).read_bytes() == fixture_session.read_bytes()
+            for relative, text in companions.items():
+                assert (local_folder / relative).read_text() == text
+            assert not (dest_claude / "projects/original-checkout").exists()
+            assert (checkout / ".claude/skills/scoped/SKILL.md").read_text() == "# Edited in Claude"
+            assert (dest_claude / "skills/claude-skill/SKILL.md").read_text() == "# Claude skill"
+            session.send(b"\x1b2")
+            session.wait_for("renamed-checkout")
+            session.wait_for("2 sessions [private] renamed-checkout")
+            session.wait_absent("Remote projects · refreshing", timeout=20)
+            session.click_text("2 sessions [private] sample-project", within=(60, 1, 60, 33))
+            session.send(b"\x1b[19~")
+            session.wait_for("2 sessions [public] renamed-checkout")
+            session.wait_for("2 sessions [public] sample-project")
+            session.click_text("2 sessions [public] renamed-checkout", within=(0, 1, 60, 33))
+            session.send(b"\x1b[19~")
+            session.wait_for("2 sessions [private] sample-project")
+            assert "Claude fixture conversation" not in session.screen.text
+            # Keep the worker waiting at the sync lock while navigating the cached views.
+            with (session.config_dir / "agentsync/sync.lock").open("rb") as sync_lock:
+                fcntl.flock(sync_lock, fcntl.LOCK_EX)
+                session.send(b"\x13")
+                session.wait_for("Esc Cancel")
+                session.send(b"\x1b1")
+                session.wait_for("Remote skills")
+                session.click_text("Esc Cancel")
+                session.wait_for("Sync cancelled")
             session.send(b"\x11")
             session.wait_exit()
             lock = session.config_dir / "agentsync/background.lock"

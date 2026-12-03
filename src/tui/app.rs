@@ -1,12 +1,7 @@
 mod tree;
 mod view;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::mpsc,
-    thread,
-    time::Duration,
-};
+use std::{collections::HashSet, sync::mpsc, thread, time::Duration};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -19,19 +14,15 @@ use ratatui_textarea::TextArea;
 use super::{clipboard::TextClipboard, output::Output, widgets as ui};
 use crate::{
     config::Config,
-    history::SessionSummary,
     model::{Scope, Visibility},
-    service::{
-        self, HistorySyncRequest, ProjectView, PullRequest, PushRequest, RemoteSkillView, SkillView,
-    },
+    service::{self, PullRequest, PushRequest, RemoteSkillView, SkillView},
 };
 
 #[derive(Clone)]
 enum Item {
     Local(SkillView),
     Remote(RemoteSkillView),
-    Project(ProjectView),
-    Session(SessionSummary),
+    Project(service::HistoryProject),
 }
 impl Item {
     fn label(&self) -> String {
@@ -41,8 +32,21 @@ impl Item {
                 "{} [{}] {} ({}, v{})",
                 s.name, s.scope, s.author_email, s.visibility, s.sync_version
             ),
-            Self::Project(p) => format!("{} ({} chats)", p.name, p.session_count),
-            Self::Session(s) => format!("[{}] {}", s.agent, s.title),
+            Self::Project(p) => format!(
+                "{} {} [{}] {}{}",
+                p.sessions,
+                if p.sessions == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                },
+                p.visibility,
+                p.name,
+                p.shared_by
+                    .as_ref()
+                    .map(|author| format!(" ({author})"))
+                    .unwrap_or_default()
+            ),
         }
     }
     fn document(&self) -> String {
@@ -55,7 +59,7 @@ impl Item {
                 s.files.len()
             ),
             Self::Remote(s) => format!(
-                "{} [{}]\nAuthor: {} | {} | v{}\n{} files\n\nEnter or Right: expand skill\nSelect a file to read it.\nF7: pull the whole skill",
+                "{} [{}]\nAuthor: {} | {} | v{}\n{} files\n\nEnter or Right: expand skill\nSelect a file to read it.\nF7: pull the whole skill\nDelete: remove it from the archive (author only)",
                 s.name,
                 s.scope,
                 s.author_email,
@@ -63,42 +67,42 @@ impl Item {
                 s.sync_version,
                 s.files.len()
             ),
-            Self::Project(p) if p.path == service::ARCHIVED_SESSIONS => format!(
-                "{}\n{} conversations\n\nEnter: browse conversations\nCtrl+S: sync all",
-                p.name, p.session_count
-            ),
-            Self::Project(p) => format!(
-                "{}\n{}\n{} conversations\n\nEnter: browse conversations\nF5: sync this project's history\nCtrl+S: sync all",
-                p.name, p.path, p.session_count
-            ),
-            Self::Session(s) => format!(
-                "{}\n{}\n\nEnter: read conversation",
-                s.title,
-                s.started_at.as_deref().unwrap_or("Unknown date")
-            ),
+            Self::Project(_) => self.label(),
         }
     }
 }
+/// The saved URL is ignored while an environment override is set.
+fn override_note() -> &'static str {
+    if std::env::var("AGENTSYNC_DATABASE_URL").is_ok_and(|url| !url.trim().is_empty()) {
+        " AGENTSYNC_DATABASE_URL still overrides it on the next launch."
+    } else {
+        ""
+    }
+}
+
 #[derive(Clone)]
 enum Action {
     Refresh,
-    Sessions(ProjectView),
-    Read(SessionSummary),
     SyncAll,
-    Push(SkillView, Visibility),
-    Pull(RemoteSkillView, bool),
-    History(ProjectView),
+    Push(PushRequest),
+    Pull(PullRequest),
+    Visibility(service::HistoryProject, Visibility),
+    RemoveSkill(RemoteSkillView),
+    RemoveProject(service::HistoryProject),
 }
 enum Update {
-    Items(Vec<Item>),
-    Document(String),
     Done(String, Option<PullRequest>),
     Connected(Config, Option<String>),
+    Disconnected(Option<String>),
 }
 enum Dialog {
     Connection,
+    /// Ask for a CA certificate after TLS trust fails for this connection.
+    Certificate(Config),
     Filter,
     Overwrite(PullRequest),
+    /// Confirm removing a skill or project from the archive.
+    Remove(Action),
     Help,
 }
 
@@ -107,17 +111,46 @@ struct Geometry {
     tabs: Vec<Rect>,
     buttons: Vec<Rect>,
     browser: Rect,
+    browsers: [Rect; 4],
     output: Rect,
     field: Rect,
     apply: Rect,
     cancel: Rect,
 }
 
-pub struct App {
-    config: Option<Config>,
-    tab: usize,
+#[derive(Default)]
+struct Browser {
     items: Vec<Item>,
     selection: ListState,
+    expanded: HashSet<String>,
+    filter: String,
+}
+
+type Refresh = mpsc::Receiver<Result<Vec<Item>>>;
+
+impl Browser {
+    fn rows(&self) -> Vec<tree::Row> {
+        tree::rows(&self.items, &self.expanded, &self.filter)
+    }
+    fn replace(&mut self, items: Vec<Item>) {
+        let selected = self
+            .selection
+            .selected()
+            .and_then(|i| self.rows().get(i).map(|r| r.key.clone()));
+        self.items = items;
+        let rows = self.rows();
+        let index = selected
+            .and_then(|key| rows.iter().position(|r| r.key == key))
+            .unwrap_or(0);
+        self.selection.select((!rows.is_empty()).then_some(index));
+    }
+}
+pub struct App {
+    browsers: [Browser; 4],
+    refreshes: [Option<Refresh>; 4],
+    cancellation: Option<crate::operation::Cancellation>,
+    config: Option<Config>,
+    tab: usize,
     output: Output,
     focus_output: bool,
     status: String,
@@ -127,13 +160,12 @@ pub struct App {
     dialog_focus: usize,
     input: TextArea<'static>,
     pending: Option<Action>,
+    /// The connection being saved, kept so a TLS failure can retry it with a CA.
+    attempt: Option<Config>,
     geometry: Geometry,
     clipboard: TextClipboard,
-    visibility: Visibility,
-    filter: String,
-    expanded: HashSet<String>,
-    project: Option<ProjectView>,
     dragging: bool,
+    quit_requested: bool,
     too_small: bool,
 }
 impl App {
@@ -141,8 +173,9 @@ impl App {
         Self {
             config,
             tab: 0,
-            items: Vec::new(),
-            selection: ListState::default(),
+            browsers: Default::default(),
+            refreshes: Default::default(),
+            cancellation: None,
             output: Output::default(),
             focus_output: false,
             status: "Loading local skills...".into(),
@@ -152,19 +185,23 @@ impl App {
             dialog_focus: 0,
             input: ui::text(""),
             pending: None,
+            attempt: None,
             geometry: Geometry::default(),
             clipboard: TextClipboard::new("AGENTSYNC_CLIPBOARD"),
-            visibility: Visibility::Private,
-            filter: String::new(),
-            expanded: HashSet::new(),
-            project: None,
             dragging: false,
+            quit_requested: false,
             too_small: false,
         }
     }
     pub fn new(config: Option<Config>) -> Self {
         let mut app = Self::empty(config);
         app.action(Action::Refresh);
+        if let Some(config) = app.config.clone()
+            && let Some(path) = config.missing_certificate()
+        {
+            let reason = format!("Saved TLS CA certificate {} is missing.", path.display());
+            app.certificate_dialog(config, &reason);
+        }
         app
     }
     fn spawn(&mut self, task: impl FnOnce() -> Result<Update> + Send + 'static) {
@@ -176,59 +213,154 @@ impl App {
         self.busy = true;
         self.status = "Working...".into();
     }
+    fn focus_browser(&mut self, index: usize) {
+        if self.tab != index {
+            self.tab = index;
+            self.preview();
+        }
+        self.focus_output = false;
+    }
+    fn refresh(&mut self) {
+        for pane in (self.tab & !1)..=(self.tab | 1) {
+            if self.refreshes[pane].is_some() || (pane % 2 == 1 && self.config.is_none()) {
+                continue;
+            }
+            let config = self.config.clone();
+            let (tx, rx) = mpsc::channel();
+            self.refreshes[pane] = Some(rx);
+            thread::spawn(move || {
+                let result = match pane {
+                    0 => service::list_skills()
+                        .map(|items| items.into_iter().map(Item::Local).collect()),
+                    1 => service::list_remote_skills(config.as_ref().unwrap())
+                        .map(|items| items.into_iter().map(Item::Remote).collect()),
+                    2 => service::local_projects()
+                        .map(|v| v.into_iter().map(Item::Project).collect()),
+                    _ => service::remote_projects(config.as_ref().unwrap())
+                        .map(|v| v.into_iter().map(Item::Project).collect()),
+                };
+                let _ = tx.send(result);
+            });
+        }
+    }
+    fn poll_refresh(&mut self) -> bool {
+        let mut changed = false;
+        for pane in 0..4 {
+            let Some(rx) = &self.refreshes[pane] else {
+                continue;
+            };
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(_) => Err(anyhow::anyhow!("Refresh worker stopped")),
+            };
+            self.refreshes[pane] = None;
+            changed = true;
+            match result {
+                Ok(items) => {
+                    self.browsers[pane].replace(items);
+                    if pane == self.tab {
+                        self.preview();
+                        if self.status.starts_with("Loading") {
+                            self.status.clear();
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.status = format!("Error: {error:#}");
+                    if crate::db::certificate_required(&error)
+                        && self.dialog.is_none()
+                        && !self.busy
+                        && let Some(config) = self.config.clone()
+                    {
+                        self.certificate_dialog(config, &format!("{error:#}."));
+                    }
+                }
+            }
+        }
+        if changed {
+            let (local, remote) = self.browsers.split_at_mut(3);
+            let visibility: std::collections::HashMap<_, _> = remote[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Project(p) if p.shared_by.is_none() => Some((&p.key, p.visibility)),
+                    _ => None,
+                })
+                .collect();
+            for item in &mut local[2].items {
+                if let Item::Project(p) = item {
+                    p.visibility = visibility.get(&p.key).copied().unwrap_or_default();
+                }
+            }
+        }
+        changed
+    }
+    fn start_sync(&mut self, task: impl FnOnce() -> Result<Update> + Send + 'static) {
+        let token = crate::operation::Cancellation::default();
+        self.cancellation = Some(token.clone());
+        self.spawn(move || token.run(task));
+    }
+    fn cancel(&mut self) {
+        if self.cancellation.as_ref().is_some_and(|c| c.cancel()) {
+            self.status = "Cancelling sync…".into();
+        }
+    }
     fn action(&mut self, action: Action) {
+        if matches!(action, Action::Refresh)
+            && (self.tab.is_multiple_of(2) || self.config.is_some())
+        {
+            self.refresh();
+            return;
+        }
         if self.busy {
             return;
         }
         let needs_connection = matches!(
             action,
-            Action::SyncAll | Action::Push(..) | Action::Pull(..) | Action::History(..)
-        ) || (matches!(action, Action::Refresh) && self.tab == 1);
+            Action::SyncAll
+                | Action::Push(..)
+                | Action::Pull(..)
+                | Action::Visibility(..)
+                | Action::RemoveSkill(..)
+                | Action::RemoveProject(..)
+        ) || (matches!(action, Action::Refresh) && self.tab % 2 == 1);
         if needs_connection && self.config.is_none() {
+            self.connection_dialog("");
             self.pending = Some(action);
-            self.input = ui::text("");
-            self.input.set_mask_char('•');
-            self.dialog_focus = 0;
-            self.dialog = Some(Dialog::Connection);
             self.status = "Enter a SQL connection URL to sync.".into();
             return;
         }
         let config = self.config.clone();
-        let tab = self.tab;
-        let project = self.project.clone();
-        self.spawn(move || {
+        if let Action::Visibility(project, visibility) = action {
+            self.spawn(move || {
+                service::set_project_visibility(config.as_ref().unwrap(), &project, visibility)?;
+                Ok(Update::Done(
+                    format!("{} is {visibility}", project.name),
+                    None,
+                ))
+            });
+            return;
+        }
+        self.start_sync(move || {
             let connected = || config.as_ref().ok_or_else(|| anyhow::anyhow!("Connect to a database first"));
             match action {
-                Action::Refresh => {
-                    let items = match tab {
-                        0 => service::list_skills()?.into_iter().map(Item::Local).collect(),
-                        1 => service::list_remote_skills(connected()?)?.into_iter().map(Item::Remote).collect(),
-                        _ => match project {
-                            Some(p) => service::list_sessions(&p.path)?.into_iter().map(Item::Session).collect(),
-                            None => service::list_projects()?.into_iter().map(Item::Project).collect(),
-                        },
-                    }; Ok(Update::Items(items))
+                Action::Refresh | Action::Visibility(..) => unreachable!(),
+                Action::RemoveSkill(skill) => {
+                    let files = service::remove_remote_skill(connected()?, &skill)?;
+                    Ok(Update::Done(format!("Removed skill {} from the archive ({files} files). Local copies are kept.", skill.name), None))
                 }
-                Action::Sessions(p) => Ok(Update::Items(service::list_sessions(&p.path)?.into_iter().map(Item::Session).collect())),
-                Action::Read(s) => {
-                    let session = service::load_session(&s.path)?;
-                    let mut document = format!("{} [{}]\n{}\n", session.summary.title, session.summary.agent, session.summary.project_path);
-                    for message in session.messages { document.push_str(&format!("\n[{}] {}\n{}\n", message.role, message.timestamp.as_deref().unwrap_or(""), message.content)); }
-                    Ok(Update::Document(document))
+                Action::RemoveProject(project) => {
+                    let sessions = service::remove_remote_project(connected()?, &project)?;
+                    Ok(Update::Done(format!("Removed project {} and {sessions} sessions from the archive. Local transcripts are kept.", project.name), None))
                 }
                 Action::SyncAll => Ok(Update::Done(super::summary(&service::sync_all(connected()?)?), None)),
-                Action::History(p) => Ok(Update::Done(super::summary(&service::sync_history(connected()?, HistorySyncRequest { project_root: p.path, project_key: Some(p.key) })?), None)),
-                Action::Push(s, visibility) => Ok(Update::Done(super::summary(&service::push(connected()?, PushRequest {
-                    scope: s.scope, project_root: s.project_path, project_key: Some(s.project_key), resource: "skills".into(),
-                    default_visibility: visibility, skill_visibility: HashMap::new(), skill_name: Some(s.name),
-                })?), None)),
-                Action::Pull(s, overwrite) => {
-                    let root = if s.scope == Scope::Project {
-                        Some(service::list_projects()?.into_iter().find(|p| p.key == s.project_key)
-                            .ok_or_else(|| anyhow::anyhow!("No local project matches this skill. Open the matching checkout and restart AgentSync."))?.path)
-                    } else { None };
-                    let request = PullRequest { scope: s.scope, project_root: root, project_key: Some(s.project_key), resource: "skills".into(),
-                        author: Some(s.author_email), overwrite, skill_name: Some(s.name) };
+                Action::Push(request) => Ok(Update::Done(super::summary(&service::push(connected()?,request)?),None)),
+                Action::Pull(mut request) => {
+                    if request.scope==Scope::Project && request.project_root.is_none() {
+                        request.project_root=Some(service::list_projects()?.into_iter().find(|p|Some(&p.key)==request.project_key.as_ref())
+                            .ok_or_else(||anyhow::anyhow!("Open the checkout for this project before pulling its skills"))?.path);
+                    }
                     let result = service::pull(connected()?, request.clone())?;
                     let confirmation = (result.conflicts > 0).then_some(request);
                     Ok(Update::Done(super::summary(&result), confirmation))
@@ -236,36 +368,103 @@ impl App {
             }
         });
     }
+    fn connection_dialog(&mut self, url: &str) {
+        self.input = ui::text(url);
+        self.input.move_cursor(ratatui_textarea::CursorMove::End);
+        self.input.set_mask_char('•');
+        self.dialog_focus = 0;
+        self.pending = None;
+        self.dialog = Some(Dialog::Connection);
+    }
+    /// Open the connection dialog with the active URL so it can be replaced or cleared.
+    fn configure(&mut self) {
+        if self.busy {
+            self.status = "Wait for the current operation before changing the database.".into();
+            return;
+        }
+        let url = self
+            .config
+            .as_ref()
+            .map(|config| config.database_url.clone())
+            .unwrap_or_default();
+        self.connection_dialog(&url);
+        self.status = if self.config.is_some() {
+            "Edit the URL and press Enter. Clear it to disconnect.".into()
+        } else {
+            "Enter a SQL connection URL to sync.".into()
+        };
+    }
+    /// Prompt for a PEM CA file, keeping any pending action for after the retry.
+    fn certificate_dialog(&mut self, config: Config, reason: &str) {
+        let suggested = config
+            .tls_ca_cert
+            .clone()
+            .or_else(|| std::env::var_os("AGENTSYNC_TLS_CA_CERT").map(Into::into))
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        self.input = ui::text(&suggested);
+        self.input.move_cursor(ratatui_textarea::CursorMove::End);
+        self.dialog_focus = 0;
+        self.dialog = Some(Dialog::Certificate(config));
+        self.status = format!("Error: {reason} Enter the CA certificate path.");
+    }
+    fn connect(&mut self, config: Config, dialog: Dialog) {
+        self.attempt = Some(config.clone());
+        self.dialog = Some(dialog);
+        self.spawn(move || {
+            let config = config.connect_and_save()?;
+            let mut background_error = None;
+            if !cfg!(test) && crate::background::enabled() {
+                background_error = crate::background::start(None)
+                    .err()
+                    .map(|error| error.to_string());
+            }
+            Ok(Update::Connected(config, background_error))
+        });
+    }
+    fn reset_remote(&mut self) {
+        for pane in [1, 3] {
+            self.browsers[pane] = Browser::default();
+            self.refreshes[pane] = None;
+        }
+        self.refresh();
+        self.preview();
+    }
     fn visible(&self) -> Vec<tree::Row> {
-        tree::rows(&self.items, &self.expanded, &self.filter)
+        self.browsers[self.tab].rows()
     }
     fn selected_row(&self) -> Option<tree::Row> {
-        self.selection
+        self.browsers[self.tab]
+            .selection
             .selected()
             .and_then(|i| self.visible().get(i).cloned())
     }
-    fn selected(&self) -> Option<Item> {
-        self.selected_row().map(|row| self.items[row.item].clone())
+    fn selected(&self) -> Option<&Item> {
+        self.selected_row()
+            .map(|row| &self.browsers[self.tab].items[row.item])
     }
     fn preview(&mut self) {
         let text = self.selected_row().map_or_else(
             || "No items. F3 refreshes; / filters by name, author or file path.".into(),
             |row| match row.node {
-                tree::Node::File(index) => {
-                    self.items[row.item].files().unwrap()[index].content.clone()
-                }
+                tree::Node::File(index) => self.browsers[self.tab].items[row.item].files().unwrap()
+                    [index]
+                    .content
+                    .clone(),
                 tree::Node::Directory(path) => {
                     format!("{path}\n\nEnter or Right: expand directory\nSelect a file to read it.")
                 }
-                tree::Node::Item => self.items[row.item].document(),
+                tree::Node::Item => self.browsers[self.tab].items[row.item].document(),
             },
         );
-        self.output.set(&text, "");
+        if !self.output.matches_body(&text) {
+            self.output.set(&text, "");
+        }
     }
     fn toggle_branch(&mut self) -> bool {
         if let Some(row) = self.selected_row().filter(|row| row.branch) {
-            if !self.expanded.remove(&row.key) {
-                self.expanded.insert(row.key);
+            if !self.browsers[self.tab].expanded.remove(&row.key) {
+                self.browsers[self.tab].expanded.insert(row.key);
             }
             self.preview();
             return true;
@@ -282,13 +481,13 @@ impl App {
                     self.toggle_branch();
                 } else if self
                     .visible()
-                    .get(self.selection.selected().unwrap_or(0) + 1)
+                    .get(self.browsers[self.tab].selection.selected().unwrap_or(0) + 1)
                     .is_some_and(|child| child.parent.as_deref() == Some(&row.key))
                 {
-                    self.select(self.selection.selected().unwrap_or(0) + 1);
+                    self.select(self.browsers[self.tab].selection.selected().unwrap_or(0) + 1);
                 }
             }
-        } else if row.branch && row.open && self.filter.is_empty() {
+        } else if row.branch && row.open && self.browsers[self.tab].filter.is_empty() {
             self.toggle_branch();
         } else if let Some(parent) = row.parent
             && let Some(index) = self.visible().iter().position(|row| row.key == parent)
@@ -298,11 +497,13 @@ impl App {
     }
     fn select(&mut self, index: usize) {
         let len = self.visible().len();
-        self.selection
+        self.browsers[self.tab]
+            .selection
             .select((len > 0).then_some(index.min(len.saturating_sub(1))));
         self.preview();
     }
-    fn poll(&mut self) {
+    fn poll(&mut self) -> bool {
+        let refreshed = self.poll_refresh();
         let result = self.receiver.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -312,92 +513,86 @@ impl App {
         });
         if let Some(result) = result {
             self.receiver = None;
+            let was_sync = self.cancellation.take().is_some();
             self.busy = false;
             match result {
-                Ok(Update::Items(items)) => {
-                    self.items = items;
-                    self.select(0);
-                    self.status = format!("{} items", self.items.len());
-                }
-                Ok(Update::Document(document)) => {
-                    self.output.set(&document, "");
-                    self.focus_output = true;
-                    self.status = "Conversation loaded (plain text)".into();
-                }
                 Ok(Update::Done(status, confirmation)) => {
-                    self.status = status.clone();
-                    self.output.set(&status, "");
+                    self.status = status;
+                    self.refreshes = Default::default();
+                    self.refresh();
                     if let Some(request) = confirmation {
                         self.dialog_focus = 1;
                         self.dialog = Some(Dialog::Overwrite(request));
                     }
                 }
                 Ok(Update::Connected(config, background_error)) => {
+                    self.attempt = None;
+                    let switched = self.config.as_ref().map(|old| old.database_url.as_str())
+                        != Some(config.database_url.as_str());
+                    let target = crate::config::redact_database_url(&config.database_url);
                     self.config = Some(config);
                     self.dialog = None;
                     self.status = background_error.map_or_else(
-                        || "Connected. URL saved privately in config.toml.".into(),
+                        || {
+                            format!(
+                                "Connected to {target}. URL saved privately in config.toml.{}",
+                                override_note()
+                            )
+                        },
                         |error| {
                             format!(
                                 "Error: connected, but background sync could not start: {error}"
                             )
                         },
                     );
+                    if switched {
+                        self.reset_remote();
+                    }
                     if let Some(action) = self.pending.take() {
                         self.action(action);
                     }
                 }
+                Ok(Update::Disconnected(warning)) => {
+                    self.config = None;
+                    self.dialog = None;
+                    self.pending = None;
+                    self.status = warning.map_or_else(
+                        || format!("Disconnected. Saved URL removed.{}", override_note()),
+                        |error| {
+                            format!(
+                                "Error: disconnected, but background sync did not stop: {error}"
+                            )
+                        },
+                    );
+                    self.reset_remote();
+                }
                 Err(error) => {
+                    let attempt = self.attempt.take();
                     self.status = format!("Error: {error:#}");
-                    if self.dialog.is_none() {
-                        self.output.set(&self.status, "");
+                    if crate::db::certificate_required(&error)
+                        && let Some(config) = attempt.or_else(|| self.config.clone())
+                    {
+                        self.certificate_dialog(config, &format!("{error:#}."));
+                    } else if was_sync {
+                        self.refreshes = Default::default();
+                        self.refresh();
                     }
                 }
             }
+            return true;
         }
+        refreshed
     }
     fn switch(&mut self, tab: usize) {
-        if self.busy {
-            return;
-        }
-        self.tab = tab;
-        self.project = None;
-        self.filter.clear();
-        self.items.clear();
-        self.expanded.clear();
-        self.selection.select(None);
-        self.output.set("", "");
-        self.focus_output = false;
+        self.focus_browser(tab);
         self.action(Action::Refresh);
     }
     fn activate(&mut self) {
-        if self.toggle_branch() {
-            return;
-        }
-        match self.selected() {
-            Some(Item::Project(p)) => {
-                self.project = Some(p.clone());
-                self.filter.clear();
-                self.action(Action::Sessions(p));
-            }
-            Some(Item::Session(s)) => self.action(Action::Read(s)),
-            _ => self.focus_output = true,
+        if self.tab < 2 && !self.toggle_branch() {
+            self.focus_output = true;
         }
     }
     fn main_sync(&mut self) {
-        if self.tab == 2
-            && let Some(p) = self
-                .project
-                .clone()
-                .or_else(|| match self.selected() {
-                    Some(Item::Project(p)) => Some(p),
-                    _ => None,
-                })
-                .filter(|p| p.path != service::ARCHIVED_SESSIONS)
-        {
-            self.action(Action::History(p));
-            return;
-        }
         self.action(Action::SyncAll);
     }
     fn toolbar(&mut self, i: usize) {
@@ -405,87 +600,148 @@ impl App {
             0 => self.main_sync(),
             1 => {
                 if let Some(Item::Local(s)) = self.selected() {
-                    self.action(Action::Push(s, self.visibility));
+                    self.action(Action::Push(PushRequest {
+                        scope: s.scope,
+                        project_root: s.project_path.clone(),
+                        project_key: Some(s.project_key.clone()),
+                        resource: "skills".into(),
+                        skill_name: Some(s.name.clone()),
+                    }));
                 }
             }
             2 => {
                 if let Some(Item::Remote(s)) = self.selected() {
-                    self.action(Action::Pull(s, false));
+                    self.action(Action::Pull(PullRequest {
+                        scope: s.scope,
+                        project_root: None,
+                        project_key: Some(s.project_key.clone()),
+                        resource: "skills".into(),
+                        author: Some(s.author_email.clone()),
+                        skill_name: Some(s.name.clone()),
+                        overwrite: false,
+                    }));
                 }
             }
-            3 => {
+            3 => self.configure(),
+            4 => {
                 self.dialog_focus = 1;
                 self.dialog = Some(Dialog::Help);
             }
+            5 => self.quit_requested = self.quit(),
+            6 => self.cancel(),
             _ => {}
         }
     }
+    /// Ask before removing the selected remote skill or project.
+    fn request_remove(&mut self) {
+        let email = self.config.as_ref().map(|config| config.email.as_str());
+        let action = match (self.tab, self.selected()) {
+            (1, Some(Item::Remote(skill))) => {
+                if email.is_some_and(|email| !email.is_empty() && email != skill.author_email) {
+                    self.status = "Only the author can remove this skill.".into();
+                    return;
+                }
+                Action::RemoveSkill(skill.clone())
+            }
+            (3, Some(Item::Project(project))) => {
+                if project.shared_by.is_some() {
+                    self.status = "Only the project owner can remove its sessions.".into();
+                    return;
+                }
+                Action::RemoveProject(project.clone())
+            }
+            _ => {
+                self.status = "Select a remote skill or remote project to remove.".into();
+                return;
+            }
+        };
+        self.dialog_focus = 1;
+        self.dialog = Some(Dialog::Remove(action));
+    }
+    fn dialog_available(&self) -> bool {
+        !self.busy || matches!(self.dialog, Some(Dialog::Filter | Dialog::Help))
+    }
     fn submit(&mut self) {
-        if self.busy {
+        if !self.dialog_available() {
             return;
         }
         match self.dialog.take() {
             Some(Dialog::Connection) => {
-                let url = ui::value(&self.input);
-                let config = Config::from_url(url);
+                let url = ui::value(&self.input).trim().to_owned();
+                if url.is_empty() && self.config.is_some() {
+                    self.dialog = Some(Dialog::Connection);
+                    self.spawn(move || {
+                        crate::config::forget()?;
+                        let warning = if cfg!(test) {
+                            None
+                        } else {
+                            crate::background::stop()
+                                .err()
+                                .map(|error| error.to_string())
+                        };
+                        Ok(Update::Disconnected(warning))
+                    });
+                    return;
+                }
+                let mut config = Config::from_url(url);
                 if let Err(error) = config.validate() {
                     self.status = format!("Error: {error}");
                     self.dialog = Some(Dialog::Connection);
                     return;
                 }
-                self.dialog = Some(Dialog::Connection);
-                self.spawn(move || {
-                    let config = config.connect_and_save()?;
-                    let mut background_error = None;
-                    if !cfg!(test) && crate::background::enabled() {
-                        background_error = crate::background::start(None)
-                            .err()
-                            .map(|error| error.to_string());
-                    }
-                    Ok(Update::Connected(config, background_error))
-                });
+                // Keep a previously trusted CA; a stale path leads to the certificate prompt.
+                config.tls_ca_cert = self.config.as_ref().and_then(|old| old.tls_ca_cert.clone());
+                self.connect(config, Dialog::Connection);
+            }
+            Some(Dialog::Certificate(mut config)) => {
+                let path = ui::value(&self.input).trim().to_owned();
+                if path.is_empty() {
+                    self.status =
+                        "Error: a CA certificate path is required for this server.".into();
+                    self.dialog = Some(Dialog::Certificate(config));
+                    return;
+                }
+                config.tls_ca_cert = Some(path.into());
+                self.connect(config.clone(), Dialog::Certificate(config));
             }
             Some(Dialog::Filter) => {
-                self.filter = ui::value(&self.input);
+                self.browsers[self.tab].filter = ui::value(&self.input);
                 self.select(0);
             }
             Some(Dialog::Overwrite(mut request)) => {
                 request.overwrite = true;
-                let config = self.config.clone().unwrap();
-                self.spawn(move || {
-                    Ok(Update::Done(
-                        super::summary(&service::pull(&config, request)?),
-                        None,
-                    ))
-                });
+                self.action(Action::Pull(request));
             }
+            Some(Dialog::Remove(action)) => self.action(action),
             _ => {}
         }
+    }
+    fn quit(&mut self) -> bool {
+        if self.busy {
+            self.status = "Operation running. Press Esc to cancel, then Ctrl+Q to quit.".into();
+        }
+        !self.busy
     }
     fn key(&mut self, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
         if key.modifiers.contains(M::CONTROL) && key.code == K::Char('q') {
-            if self.busy {
-                self.status = "Operation running. Wait for completion before quitting; committed changes persist.".into();
-                return false;
-            }
-            return true;
+            return self.quit();
         }
         if self.too_small {
             return false;
         }
         if self.dialog.is_some() {
             match key.code {
-                K::Esc if !self.busy => {
+                K::Esc if self.dialog_available() => {
                     self.dialog = None;
                     self.pending = None;
                 }
                 K::Tab | K::BackTab => {
                     let first = usize::from(!matches!(
                         self.dialog,
-                        Some(Dialog::Connection | Dialog::Filter)
+                        Some(Dialog::Connection | Dialog::Certificate(_) | Dialog::Filter)
                     ));
                     self.dialog_focus = if key.code == K::BackTab {
                         if self.dialog_focus <= first {
@@ -499,13 +755,25 @@ impl App {
                         self.dialog_focus + 1
                     };
                 }
-                K::Enter if self.dialog_focus == 2 && !self.busy => {
+                K::Enter if self.dialog_focus == 2 && self.dialog_available() => {
                     self.dialog = None;
                     self.pending = None;
                 }
                 K::Enter => self.submit(),
-                _ if matches!(self.dialog, Some(Dialog::Connection | Dialog::Filter))
-                    && !self.busy
+                K::Char('r')
+                    if key.modifiers.contains(M::CONTROL)
+                        && matches!(self.dialog, Some(Dialog::Connection)) =>
+                {
+                    if self.input.mask_char().is_some() {
+                        self.input.clear_mask_char();
+                    } else {
+                        self.input.set_mask_char('•');
+                    }
+                }
+                _ if matches!(
+                    self.dialog,
+                    Some(Dialog::Connection | Dialog::Certificate(_) | Dialog::Filter)
+                ) && self.dialog_available()
                     && self.dialog_focus == 0 =>
                 {
                     self.edit_input(key)
@@ -517,7 +785,7 @@ impl App {
         if key.modifiers.contains(M::ALT) {
             match key.code {
                 K::Char('1') => self.switch(0),
-                K::Char('2') => self.switch(1),
+                K::Char('2') => self.switch(2),
                 K::Char('3') => self.switch(2),
                 _ => {}
             }
@@ -542,40 +810,73 @@ impl App {
             }
         }
         match key.code {
-            K::Tab | K::BackTab => self.focus_output = !self.focus_output,
+            K::Tab | K::BackTab => {
+                let backward = key.code == K::BackTab;
+                if self.tab >= 2 {
+                    self.focus_browser(5 - self.tab);
+                } else if self.focus_output {
+                    self.focus_browser(if backward { 1 } else { 0 });
+                } else if (self.tab == 1) != backward {
+                    self.focus_output = true;
+                } else {
+                    self.focus_browser(1 - self.tab);
+                }
+            }
             K::F(1) => {
                 self.dialog_focus = 1;
                 self.dialog = Some(Dialog::Help);
             }
+            K::F(2) => self.configure(),
             K::F(3) => self.action(Action::Refresh),
             K::F(5) => self.main_sync(),
             K::F(6) => self.toolbar(1),
             K::F(7) => self.toolbar(2),
+            K::Delete if !self.busy => self.request_remove(),
             K::F(8) => {
-                self.visibility = if self.visibility == Visibility::Private {
-                    Visibility::Public
-                } else {
-                    Visibility::Private
-                };
+                if let Some(Item::Project(p)) = self.selected() {
+                    if p.shared_by.is_some() {
+                        self.status = "Only the project owner can change visibility.".into();
+                    } else {
+                        let visibility = if p.visibility == Visibility::Private {
+                            Visibility::Public
+                        } else {
+                            Visibility::Private
+                        };
+                        self.action(Action::Visibility(p.clone(), visibility));
+                    }
+                }
             }
             K::Char('/') => {
                 self.dialog_focus = 0;
-                self.input = ui::text(&self.filter);
+                self.input = ui::text(&self.browsers[self.tab].filter);
                 self.dialog = Some(Dialog::Filter);
             }
-            K::Esc if !self.busy => {
-                self.focus_output = false;
-                if self.project.take().is_some() {
-                    self.filter.clear();
-                    self.action(Action::Refresh);
-                }
-            }
+            K::Esc if self.cancellation.is_some() => self.cancel(),
+            K::Esc => self.focus_output = false,
             _ if self.focus_output => self.output.key(0, key),
             K::Left => self.tree_arrow(false),
             K::Right => self.tree_arrow(true),
-            K::Up => self.select(self.selection.selected().unwrap_or(0).saturating_sub(1)),
-            K::Down => self.select(self.selection.selected().map_or(0, |i| i + 1)),
-            K::Enter if !self.busy => self.activate(),
+            K::Up => self.select(
+                self.browsers[self.tab]
+                    .selection
+                    .selected()
+                    .unwrap_or(0)
+                    .saturating_sub(1),
+            ),
+            K::Down => self.select(
+                self.browsers[self.tab]
+                    .selection
+                    .selected()
+                    .map_or(0, |i| i + 1),
+            ),
+            K::Enter
+                if self.tab % 2 == 1
+                    && self.config.is_none()
+                    && self.browsers[self.tab].items.is_empty() =>
+            {
+                self.action(Action::Refresh)
+            }
+            K::Enter => self.activate(),
             _ => {}
         }
         false
@@ -615,10 +916,10 @@ impl App {
             if event.kind == MouseEventKind::Down(MouseButton::Left) {
                 if self.geometry.apply.contains(point) {
                     self.submit();
-                } else if self.geometry.cancel.contains(point) && !self.busy {
+                } else if self.geometry.cancel.contains(point) && self.dialog_available() {
                     self.dialog = None;
                     self.pending = None;
-                } else if self.geometry.field.contains(point) && !self.busy {
+                } else if self.geometry.field.contains(point) && self.dialog_available() {
                     self.dialog_focus = 0;
                     self.input.cancel_selection();
                     ui::click(&mut self.input, self.geometry.field, point);
@@ -635,8 +936,21 @@ impl App {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.dragging = false;
+                if let Some(pane) = self
+                    .geometry
+                    .browsers
+                    .iter()
+                    .position(|r| r.contains(point))
+                {
+                    self.focus_browser(pane);
+                    self.geometry.browser = self.geometry.browsers[pane];
+                    if pane % 2 == 1 && self.config.is_none() {
+                        self.action(Action::Refresh);
+                        return;
+                    }
+                }
                 if let Some(i) = self.geometry.tabs.iter().position(|r| r.contains(point)) {
-                    self.switch(i);
+                    self.switch(i * 2);
                 } else if let Some(i) = self.geometry.buttons.iter().position(|r| r.contains(point))
                 {
                     self.toolbar(i);
@@ -647,13 +961,12 @@ impl App {
                     .contains(point)
                 {
                     self.focus_output = false;
-                    let index = self.selection.offset()
+                    let index = self.browsers[self.tab].selection.offset()
                         + usize::from(point.y - self.geometry.browser.y - 1);
                     if index < self.visible().len() {
-                        let same = self.selection.selected() == Some(index);
+                        let same = self.browsers[self.tab].selection.selected() == Some(index);
                         self.select(index);
-                        if !self.busy && (same || self.selected_row().is_some_and(|row| row.branch))
-                        {
+                        if same || self.selected_row().is_some_and(|row| row.branch) {
                             self.activate();
                         }
                     }
@@ -678,9 +991,16 @@ impl App {
                     } else {
                         self.output.scroll(0, delta, 0);
                     }
-                } else if self.geometry.browser.contains(point) {
+                } else if let Some(pane) = self
+                    .geometry
+                    .browsers
+                    .iter()
+                    .position(|r| r.contains(point))
+                {
+                    self.focus_browser(pane);
                     self.select(
-                        self.selection
+                        self.browsers[self.tab]
+                            .selection
                             .selected()
                             .unwrap_or(0)
                             .saturating_add_signed(delta as isize),
@@ -691,23 +1011,35 @@ impl App {
         }
     }
     pub fn run(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
+        let mut dirty = true;
         loop {
-            self.poll();
-            terminal.draw(|frame| self.draw(frame))?;
+            if self.poll() || dirty {
+                terminal.draw(|frame| self.draw(frame))?;
+            }
+            dirty = false;
             if !event::poll(Duration::from_millis(50))? {
                 continue;
             }
+            dirty = true;
             match event::read()? {
                 Event::Key(key) if self.key(key) => break,
                 Event::Paste(text)
                     if !self.too_small
-                        && !self.busy
-                        && matches!(self.dialog, Some(Dialog::Connection | Dialog::Filter))
+                        && self.dialog_available()
+                        && matches!(
+                            self.dialog,
+                            Some(Dialog::Connection | Dialog::Certificate(_) | Dialog::Filter)
+                        )
                         && self.dialog_focus == 0 =>
                 {
                     self.input.insert_str(text.replace(['\r', '\n'], ""));
                 }
-                Event::Mouse(mouse) => self.mouse(mouse),
+                Event::Mouse(mouse) => {
+                    self.mouse(mouse);
+                    if self.quit_requested {
+                        break;
+                    }
+                }
                 Event::Resize(..) => {
                     self.geometry = Geometry::default();
                     self.dragging = false;
@@ -759,15 +1091,16 @@ mod tests {
         for (width, height) in [(72, 26), (80, 26), (100, 30), (120, 40), (160, 48)] {
             let text = render_for_tree(&mut app, width, height);
             for label in [
-                "AgentSync",
+                "Local skills",
+                "Remote skills",
                 "F5 Sync",
                 "F6 Push",
                 "F7 Pull",
                 "F1 Help",
-                "Alt+1 Local skills",
-                "Alt+2 Remote skills",
-                "Alt+3 History",
-                "^Q quit",
+                "F2 Config",
+                "Alt+1 Skills",
+                "Alt+2 History",
+                "^Q Quit",
             ] {
                 assert!(
                     text.contains(label),
@@ -775,7 +1108,7 @@ mod tests {
                 );
             }
             for rect in &app.geometry.buttons {
-                assert_eq!(rect.y, 0);
+                assert_eq!(rect.bottom(), height);
                 assert_eq!(rect.height, 3);
                 assert!(rect.right() <= width);
             }
@@ -814,7 +1147,7 @@ mod tests {
             app.dialog = dialog;
             terminal.draw(|frame| app.draw(frame)).unwrap();
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+            assert_eq!(buffer[(89, 0)].bg, Color::Reset);
             assert_eq!(
                 buffer[(app.geometry.output.x + 2, app.geometry.output.y + 2)].bg,
                 Color::Reset
@@ -830,6 +1163,8 @@ mod tests {
     fn focus_cycles_dialog_cancellation_and_blank_clicks_are_safe() {
         let mut app = App::empty(None);
         app.key(KeyEvent::new(K::Tab, M::NONE));
+        assert_eq!(app.tab, 1);
+        app.key(KeyEvent::new(K::Tab, M::NONE));
         assert!(app.focus_output);
         app.key(KeyEvent::new(K::BackTab, M::SHIFT));
         assert!(!app.focus_output);
@@ -843,7 +1178,7 @@ mod tests {
         assert_eq!(app.dialog_focus, 2);
         app.key(KeyEvent::new(K::Enter, M::NONE));
         assert!(app.dialog.is_none());
-        assert!(app.filter.is_empty());
+        assert!(app.browsers[app.tab].filter.is_empty());
         render_for_tree(&mut app, 72, 26);
         app.mouse(event::MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -858,6 +1193,133 @@ mod tests {
         app.key(KeyEvent::new(K::Esc, M::NONE));
         assert!(app.pending.is_none());
     }
+    #[test]
+    fn config_dialog_edits_the_active_url_and_can_reveal_it() {
+        let mut app = App::empty(Some(Config::from_url(
+            "postgres://alice:secret@localhost/agentsync".into(),
+        )));
+        app.key(KeyEvent::new(K::F(2), M::NONE));
+        assert!(matches!(app.dialog, Some(Dialog::Connection)));
+        assert_eq!(
+            ui::value(&app.input),
+            "postgres://alice:secret@localhost/agentsync"
+        );
+        assert!(app.input.mask_char().is_some());
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        assert!(
+            text.contains("Current: postgres://alice:***@localhost/agentsync"),
+            "{text}"
+        );
+        assert!(text.contains("Save"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        app.key(KeyEvent::new(K::Char('r'), M::CONTROL));
+        assert!(app.input.mask_char().is_none());
+        assert!(render_for_tree(&mut app, 100, 30).contains("alice:secret"));
+        app.key(KeyEvent::new(K::Esc, M::NONE));
+        assert!(app.dialog.is_none());
+
+        // The toolbar button opens the same dialog; a running operation blocks it.
+        render_for_tree(&mut app, 100, 30);
+        let button = app.geometry.buttons[3];
+        app.mouse(event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: button.x + 1,
+            row: button.y + 1,
+            modifiers: M::NONE,
+        });
+        assert!(matches!(app.dialog, Some(Dialog::Connection)));
+        app.dialog = None;
+        app.busy = true;
+        app.key(KeyEvent::new(K::F(2), M::NONE));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn untrusted_tls_prompts_for_a_ca_path_and_keeps_the_pending_sync() {
+        let mut app = App::empty(None);
+        app.key(KeyEvent::new(K::F(5), M::NONE));
+        app.input = ui::text("postgres://db.example/agentsync");
+        app.attempt = Some(Config::from_url("postgres://db.example/agentsync".into()));
+        let (sender, receiver) = mpsc::channel();
+        app.receiver = Some(receiver);
+        app.busy = true;
+        sender
+            .send(Err(anyhow::anyhow!(
+                "invalid peer certificate: UnknownIssuer"
+            )
+            .context(crate::db::CertificateRequired)))
+            .unwrap();
+        app.poll();
+        assert!(matches!(app.dialog, Some(Dialog::Certificate(_))));
+        assert!(matches!(app.pending, Some(Action::SyncAll)));
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        assert!(text.contains("TLS CA certificate required"), "{text}");
+        assert!(text.contains("db.example"), "{text}");
+
+        // An empty path is rejected without leaving the prompt.
+        app.submit();
+        assert!(matches!(app.dialog, Some(Dialog::Certificate(_))));
+        assert!(app.status.contains("CA certificate path is required"));
+
+        // A typed path is attached to the retried connection.
+        for character in "/agentsync-missing/ca.pem".chars() {
+            app.key(KeyEvent::new(K::Char(character), M::NONE));
+        }
+        app.submit();
+        assert!(app.busy);
+        assert_eq!(
+            app.attempt.as_ref().unwrap().tls_ca_cert.as_deref(),
+            Some(std::path::Path::new("/agentsync-missing/ca.pem"))
+        );
+        let retried = app.receiver.take().unwrap().recv().unwrap();
+        assert!(retried.is_err_and(|error| crate::db::certificate_required(&error)));
+    }
+
+    #[test]
+    fn a_missing_saved_ca_file_is_requested_at_startup() {
+        let mut config = Config::from_url("sqlite:///agentsync-test-missing/archive.db".into());
+        config.tls_ca_cert = Some("/agentsync-missing/ca.pem".into());
+        let app = App::new(Some(config));
+        assert!(matches!(app.dialog, Some(Dialog::Certificate(_))));
+        assert_eq!(ui::value(&app.input), "/agentsync-missing/ca.pem");
+        assert!(app.status.contains("is missing"));
+    }
+
+    #[test]
+    fn switching_databases_clears_cached_remote_results() {
+        let mut app = App::empty(Some(Config::from_url(
+            "sqlite:///agentsync-test-missing/old.db".into(),
+        )));
+        app.browsers[3].items = vec![Item::Project(service::HistoryProject {
+            key: "k".into(),
+            name: "old".into(),
+            sessions: 1,
+            visibility: Visibility::Private,
+            shared_by: None,
+        })];
+        let (sender, receiver) = mpsc::channel();
+        app.receiver = Some(receiver);
+        app.busy = true;
+        sender
+            .send(Ok(Update::Connected(
+                Config::from_url("sqlite:///agentsync-test-missing/new.db".into()),
+                None,
+            )))
+            .unwrap();
+        app.poll();
+        assert!(app.browsers[3].items.is_empty());
+        assert_eq!(
+            app.config.as_ref().unwrap().database_url,
+            "sqlite:///agentsync-test-missing/new.db"
+        );
+        let (sender, receiver) = mpsc::channel();
+        app.receiver = Some(receiver);
+        sender.send(Ok(Update::Disconnected(None))).unwrap();
+        app.poll();
+        assert!(app.config.is_none());
+        assert!(app.status.starts_with("Disconnected"));
+    }
+
     #[test]
     fn filters_have_explicit_clipboard_undo_redo_and_readonly_output() {
         let mut app = App::empty(None);
@@ -907,9 +1369,70 @@ mod tree_tests {
         }
     }
     #[test]
+    fn remote_refresh_preserves_interactive_cached_selection() {
+        let s = skill();
+        let remote = RemoteSkillView {
+            id: "remote".into(),
+            name: s.name,
+            scope: s.scope,
+            project_key: s.project_key,
+            author_email: "user@example.com".into(),
+            visibility: Visibility::Private,
+            sync_version: 1,
+            files: s.files,
+        };
+        let mut app = App::empty(None);
+        app.focus_browser(1);
+        app.browsers[1].replace(vec![Item::Remote(remote.clone())]);
+        let (sender, receiver) = mpsc::channel();
+        app.refreshes[1] = Some(receiver);
+        app.key(KeyEvent::new(K::Right, M::NONE));
+        app.select(2);
+        assert_eq!(app.output.copy(0), "skill document");
+        let mut newer = remote;
+        newer.files[0].content = "refreshed content".into();
+        sender.send(Ok(vec![Item::Remote(newer)])).unwrap();
+        app.poll();
+        assert_eq!(app.output.copy(0), "refreshed content");
+        assert_eq!(app.browsers[1].selection.selected(), Some(2));
+    }
+    #[test]
+    fn delete_asks_before_removing_owned_remote_items_only() {
+        let project = |shared_by: Option<&str>| service::HistoryProject {
+            key: "key".into(),
+            name: "app".into(),
+            sessions: 2,
+            visibility: Visibility::Private,
+            shared_by: shared_by.map(Into::into),
+        };
+        let mut app = App::empty(None);
+        app.focus_browser(3);
+        app.browsers[3].replace(vec![Item::Project(project(Some("other@example.com")))]);
+        app.key(KeyEvent::new(K::Delete, M::NONE));
+        assert!(app.dialog.is_none());
+        assert!(app.status.contains("Only the project owner"));
+
+        app.browsers[3].replace(vec![Item::Project(project(None))]);
+        app.key(KeyEvent::new(K::Delete, M::NONE));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Remove(Action::RemoveProject(ref p))) if p.key == "key"
+        ));
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        assert!(text.contains("Remove project app and its 2 sessions"));
+        app.key(KeyEvent::new(K::Esc, M::NONE));
+        assert!(app.dialog.is_none());
+
+        // Local items are never removed from the archive.
+        app.focus_browser(2);
+        app.browsers[2].replace(vec![Item::Project(project(None))]);
+        app.key(KeyEvent::new(K::Delete, M::NONE));
+        assert!(app.dialog.is_none());
+    }
+    #[test]
     fn skill_tree_opens_individual_files_and_navigates_parents() {
         let mut app = App::empty(None);
-        app.items = vec![Item::Local(skill())];
+        app.browsers[app.tab].items = vec![Item::Local(skill())];
         app.select(0);
         assert_eq!(app.visible().len(), 1);
         assert!(!app.output.copy(0).contains("skill document"));
@@ -929,7 +1452,7 @@ mod tree_tests {
         app.key(KeyEvent::new(K::Left, M::NONE));
         assert_eq!(app.visible().len(), 3);
         app.key(KeyEvent::new(K::Left, M::NONE));
-        assert_eq!(app.selection.selected(), Some(0));
+        assert_eq!(app.browsers[app.tab].selection.selected(), Some(0));
         app.key(KeyEvent::new(K::Left, M::NONE));
         assert_eq!(app.visible().len(), 1);
         app.key(KeyEvent::new(K::Enter, M::NONE));
@@ -943,7 +1466,7 @@ mod tree_tests {
     fn remote_file_filter_preserves_ancestors_and_sync_owner() {
         let mut app = App::empty(None);
         let s = skill();
-        app.items = vec![Item::Remote(RemoteSkillView {
+        app.browsers[app.tab].items = vec![Item::Remote(RemoteSkillView {
             id: "author:test".into(),
             name: s.name,
             scope: s.scope,
@@ -953,7 +1476,7 @@ mod tree_tests {
             sync_version: 7,
             files: s.files,
         })];
-        app.filter = "run.rs".into();
+        app.browsers[app.tab].filter = "run.rs".into();
         app.select(0);
         let rows = app.visible();
         assert_eq!(rows.len(), 3);
@@ -964,7 +1487,7 @@ mod tree_tests {
         assert!(
             matches!(app.selected(),Some(Item::Remote(s)) if s.author_email == "author@example.com")
         );
-        app.filter.clear();
+        app.browsers[app.tab].filter.clear();
         app.select(0);
         assert_eq!(app.visible().len(), 1);
         // A mouse click on the folder expands it even when another row was selected.
@@ -972,7 +1495,7 @@ mod tree_tests {
         app.mouse(event::MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 2,
-            row: 5,
+            row: 2,
             modifiers: M::NONE,
         });
         assert_eq!(app.visible().len(), 3);

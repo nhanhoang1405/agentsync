@@ -109,7 +109,7 @@ pub fn run(database_url: Option<&str>) -> Result<()> {
     let detached = std::env::var(DETACHED_ENV).as_deref() == Ok("1");
     let override_url = detached.then(|| std::env::var(OVERRIDE_ENV).ok()).flatten();
     let load = || match database_url.or(override_url.as_deref()) {
-        Some(url) => Ok(Config::from_url(url.to_owned())),
+        Some(url) => Ok(Config::from_url(url.to_owned()).with_environment_certificate()),
         None => Config::load(),
     };
     load()?.validate()?;

@@ -21,7 +21,7 @@ fn contract(url: &str) {
     };
     let history = LocalResource {
         kind: ResourceKind::Histories,
-        path: "sessions/test.jsonl".into(),
+        path: "claude/history.jsonl".into(),
         content: b"private history".to_vec(),
         source: Default::default(),
         modified_at: modified,
@@ -29,7 +29,7 @@ fn contract(url: &str) {
     assert_eq!(
         db.push_with_visibility(
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             &[
                 (&resource, Visibility::Public),
@@ -43,7 +43,7 @@ fn contract(url: &str) {
         .pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
         )
@@ -54,7 +54,7 @@ fn contract(url: &str) {
     assert_eq!(pulled[0].sync_version, 1);
     db.push_with_visibility(
         &author,
-        AgentName::Codex,
+        Archive::Skills,
         &context,
         &[(&resource, Visibility::Public)],
     )
@@ -63,7 +63,7 @@ fn contract(url: &str) {
         db.pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Skills)
         )
@@ -75,7 +75,7 @@ fn contract(url: &str) {
         .pull(
             "other@example.com",
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             None,
         )
@@ -86,14 +86,14 @@ fn contract(url: &str) {
         .pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Histories),
         )
         .unwrap();
     assert_eq!(histories[0].visibility, Visibility::Private);
     assert_eq!(
-        db.skills("other@example.com", AgentName::Codex)
+        db.skills("other@example.com", Archive::Skills)
             .unwrap()
             .len(),
         1
@@ -101,7 +101,7 @@ fn contract(url: &str) {
     let listed = db
         .list(ListFilter {
             viewer_email: &author,
-            agent: AgentName::Codex,
+            archive: Archive::Skills,
             scope: Some(Scope::Global),
             kind: Some(ResourceKind::Skills),
             project_key: None,
@@ -130,10 +130,7 @@ fn sqlite_persists_binary_content_versions_timestamps_and_visibility() {
     let mut db = PortableDatabase::connect(&url, None).unwrap();
     db.migrate().unwrap();
     assert_eq!(db.author_identity().unwrap(), "sqlite@local");
-    assert_eq!(
-        db.skills("sqlite@local", AgentName::Codex).unwrap().len(),
-        1
-    );
+    assert_eq!(db.skills("sqlite@local", Archive::Skills).unwrap().len(), 1);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -173,14 +170,14 @@ fn sqlite_rolls_back_a_batch_when_one_resource_is_invalid() {
     assert!(
         db.push_with_visibility(
             "sqlite@local",
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             &[(&good, Visibility::Private), (&bad, Visibility::Private)]
         )
         .is_err()
     );
     assert!(
-        db.skills("sqlite@local", AgentName::Codex)
+        db.skills("sqlite@local", Archive::Skills)
             .unwrap()
             .is_empty()
     );

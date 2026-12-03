@@ -69,21 +69,41 @@ impl Config {
             email,
             tls_ca_cert,
         };
-        config.validate()?;
+        // A moved CA file is reported at connection time so the TUI can ask for it.
+        config.validate_connection()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_connection()?;
+        if let Some(path) = self.missing_certificate() {
+            return Err(
+                anyhow::anyhow!("TLS CA certificate {} is not a file", path.display())
+                    .context(crate::db::CertificateRequired),
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_connection(&self) -> Result<()> {
         validate_database_url(&self.database_url)?;
         if !self.email.is_empty() {
             validate_email(&self.email)?;
         }
-        if let Some(path) = &self.tls_ca_cert
-            && !path.is_file()
-        {
-            bail!("TLS CA certificate {} is not a file", path.display());
-        }
         Ok(())
+    }
+
+    /// A configured CA certificate path that no longer points at a file.
+    pub fn missing_certificate(&self) -> Option<&Path> {
+        self.tls_ca_cert.as_deref().filter(|path| !path.is_file())
+    }
+
+    /// Apply `AGENTSYNC_TLS_CA_CERT` to a URL supplied outside the saved file.
+    pub fn with_environment_certificate(mut self) -> Self {
+        if let Some(path) = env::var_os("AGENTSYNC_TLS_CA_CERT").filter(|path| !path.is_empty()) {
+            self.tls_ca_cert = Some(PathBuf::from(path));
+        }
+        self
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -134,9 +154,11 @@ impl Config {
         self.tls_ca_cert = self
             .tls_ca_cert
             .map(|path| {
-                fs::canonicalize(&path).with_context(|| {
-                    format!("could not find TLS CA certificate {}", path.display())
-                })
+                fs::canonicalize(expand_home(&path))
+                    .with_context(|| {
+                        format!("could not find TLS CA certificate {}", path.display())
+                    })
+                    .context(crate::db::CertificateRequired)
             })
             .transpose()?;
         self.validate()?;
@@ -156,6 +178,17 @@ pub fn config_path() -> Result<PathBuf> {
     let directories = ProjectDirs::from("dev", "agentsync", "agentsync")
         .context("could not locate the operating system configuration directory")?;
     Ok(directories.config_dir().join("config.toml"))
+}
+
+/// Remove the saved connection. Environment overrides are left untouched.
+pub fn forget() -> Result<()> {
+    let path = config_path()?;
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn open_lock(path: &Path) -> Result<File> {
@@ -193,6 +226,15 @@ pub fn redact_database_url(url: &str) -> String {
         parsed.query_pairs_mut().extend_pairs(params);
     }
     parsed.to_string()
+}
+
+/// Expand a leading `~` typed into the certificate prompt.
+fn expand_home(path: &Path) -> PathBuf {
+    let home = || directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    match path.strip_prefix("~") {
+        Ok(rest) => home().map_or_else(|| path.to_path_buf(), |home| home.join(rest)),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 fn validate_email(email: &str) -> Result<()> {

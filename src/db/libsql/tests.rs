@@ -25,14 +25,14 @@ fn libsql_storage_contract() {
     };
     let history = LocalResource {
         kind: ResourceKind::Histories,
-        path: "sessions/contract.jsonl".into(),
+        path: "claude/history.jsonl".into(),
         content: b"private history".to_vec(),
         ..resource.clone()
     };
     assert_eq!(
         db.push_with_visibility(
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             &[
                 (&resource, Visibility::Public),
@@ -46,7 +46,7 @@ fn libsql_storage_contract() {
         .pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
         )
@@ -56,7 +56,7 @@ fn libsql_storage_contract() {
     assert_eq!(pulled[0].sync_version, 1);
     db.push_with_visibility(
         &author,
-        AgentName::Codex,
+        Archive::Skills,
         &context,
         &[(&resource, Visibility::Public)],
     )
@@ -65,7 +65,7 @@ fn libsql_storage_contract() {
         db.pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Skills)
         )
@@ -77,7 +77,7 @@ fn libsql_storage_contract() {
         .pull(
             "other@example.com",
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             None,
         )
@@ -88,14 +88,14 @@ fn libsql_storage_contract() {
         .pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Histories),
         )
         .unwrap();
     assert_eq!(private[0].visibility, Visibility::Private);
     assert_eq!(
-        db.skills("other@example.com", AgentName::Codex)
+        db.skills("other@example.com", Archive::Skills)
             .unwrap()
             .len(),
         1
@@ -103,7 +103,7 @@ fn libsql_storage_contract() {
     let listed = db
         .list(ListFilter {
             viewer_email: &author,
-            agent: AgentName::Codex,
+            archive: Archive::Skills,
             scope: Some(Scope::Global),
             kind: Some(ResourceKind::Skills),
             project_key: None,
@@ -139,7 +139,7 @@ fn libsql_storage_contract() {
     assert!(
         db.push_with_visibility(
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             &[(&good, Visibility::Private), (&bad, Visibility::Private)]
         )
@@ -149,7 +149,7 @@ fn libsql_storage_contract() {
         .pull(
             &author,
             &author,
-            AgentName::Codex,
+            Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
         )
@@ -183,4 +183,20 @@ fn libsql_storage_contract() {
     })
     .unwrap();
     assert!(db.ping().is_ok());
+}
+
+#[test]
+#[ignore = "requires a disposable libSQL server in AGENTSYNC_TEST_LIBSQL_URL"]
+fn idle_transaction_can_still_roll_back() -> Result<()> {
+    let url = std::env::var("AGENTSYNC_TEST_LIBSQL_URL")?;
+    let mut db = LibsqlDatabase::connect(&url)?;
+    db.migrate()?;
+    db.begin_sync()?;
+    db.record_project("idle@test.example", "idle-project", "Idle project")?;
+    // The test server expires idle Hrana streams after ten seconds.
+    std::thread::sleep(Duration::from_secs(15));
+    assert_eq!(db.projects("idle@test.example")?.len(), 1);
+    db.command("ROLLBACK")?;
+    assert!(db.projects("idle@test.example")?.is_empty());
+    Ok(())
 }
