@@ -20,13 +20,14 @@ impl App {
             Constraint::Length(3),
         ])
         .split(frame.area());
-        let tabs = Layout::horizontal([
-            Constraint::Length(19),
-            Constraint::Length(20),
-            Constraint::Min(0),
-        ])
-        .split(rows[0]);
-        for (i, label) in [" Alt+1 Skills", " Alt+2 History"].iter().enumerate() {
+        let labels = [" Alt+1 Skills", " Alt+2 AGENTS.md", " Alt+3 History"];
+        let mut widths = labels
+            .iter()
+            .map(|label| Constraint::Length(label.len() as u16 + 3))
+            .collect::<Vec<_>>();
+        widths.push(Constraint::Min(0));
+        let tabs = Layout::horizontal(widths).split(rows[0]);
+        for (i, label) in labels.iter().enumerate() {
             frame.render_widget(
                 Paragraph::new(*label).style(if self.tab / 2 == i {
                     ui::selected()
@@ -38,19 +39,20 @@ impl App {
             self.geometry.tabs.push(tabs[i]);
         }
         let panels = Layout::horizontal([
-            Constraint::Percentage(if self.tab < 2 { 40 } else { 50 }),
+            Constraint::Percentage(if self.tab < HISTORY { 40 } else { 50 }),
             Constraint::Min(1),
         ])
         .split(rows[1]);
-        if self.tab < 2 {
+        let local = self.tab & !1;
+        if self.tab < HISTORY {
             let boxes =
                 Layout::vertical([Constraint::Percentage(50), Constraint::Min(1)]).split(panels[0]);
-            self.geometry.browsers[0] = boxes[0];
-            self.geometry.browsers[1] = boxes[1];
+            self.geometry.browsers[local] = boxes[0];
+            self.geometry.browsers[local + 1] = boxes[1];
             self.geometry.output = panels[1];
         } else {
-            self.geometry.browsers[2] = panels[0];
-            self.geometry.browsers[3] = panels[1];
+            self.geometry.browsers[local] = panels[0];
+            self.geometry.browsers[local + 1] = panels[1];
         }
         self.geometry.browser = self.geometry.browsers[self.tab];
         for pane in (self.tab & !1)..=(self.tab | 1) {
@@ -65,6 +67,8 @@ impl App {
             let mut title = [
                 "Local skills",
                 "Remote skills",
+                "Local AGENTS.md",
+                "Remote AGENTS.md",
                 "Local projects",
                 "Remote projects",
             ][pane]
@@ -93,7 +97,7 @@ impl App {
                 state,
             );
         }
-        if self.tab < 2 {
+        if self.tab < HISTORY {
             let reader_title = self
                 .selected_row()
                 .and_then(|row| match row.node {
@@ -198,7 +202,7 @@ impl App {
                 (certificate.as_str(), true, "Connect")
             }
             Some(Dialog::Filter) => (
-                "Filter the browser by skill name, scope, or author.\nClear the field to show every item.",
+                "Filter the browser by name, scope, author or file path.\nClear the field to show every item.",
                 true,
                 "Apply",
             ),
@@ -210,6 +214,12 @@ impl App {
                         skill.scope,
                         skill.files.len()
                     ),
+                    Action::RemoveInstructions(set) => format!(
+                        "Remove the AGENTS.md files of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        set.name,
+                        set.scope,
+                        set.files.len()
+                    ),
                     Action::RemoveProject(project) => format!(
                         "Remove project {} and its {} sessions from the archive?\nTranscripts are deleted from the database. Local transcripts stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
                         project.name, project.sessions
@@ -220,11 +230,15 @@ impl App {
                 ("", false, "Remove")
             }
             Some(Dialog::Overwrite(request)) => {
-                frame.render_widget(Paragraph::new(format!("Replace differing local files for skill {}?\nEnter pulls this skill. Esc keeps the local files.", request.skill_name.as_deref().unwrap_or("selected"))).wrap(Wrap { trim: false }), rows[0]);
+                let target = request.skill_name.as_deref().map_or_else(
+                    || "these AGENTS.md files".to_owned(),
+                    |name| format!("skill {name}"),
+                );
+                frame.render_widget(Paragraph::new(format!("Replace differing local files for {target}?\nEnter pulls them. Esc keeps the local files.")).wrap(Wrap { trim: false }), rows[0]);
                 ("", false, "Overwrite")
             }
             _ => (
-                "Alt+1 Skills | Alt+2 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push skill | F7: pull skill | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
+                "Alt+1 Skills | Alt+2 AGENTS.md | Alt+3 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
                 false,
                 "Close",
             ),

@@ -1,7 +1,8 @@
-//! Claude Code filesystem conventions, kept apart from the sync engine.
+//! Claude Code and `AGENTS.md` filesystem conventions, kept apart from the sync engine.
 
 mod claude;
 mod files;
+mod instructions;
 
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
@@ -9,6 +10,7 @@ use crate::model::LocalResource;
 
 pub use claude::ClaudeAdapter;
 pub(crate) use files::slash_path as archive_path;
+pub use instructions::InstructionsAdapter;
 
 #[derive(Debug, Default)]
 pub struct Discovery {

@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sync-") as directory:
         home, project, skill, session = fixture(directory)
         config = Path(directory) / "config"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "XDG_CONFIG_HOME": str(config), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -57,7 +57,7 @@ def main():
         sync()
         assert not (home / "skills/other").exists(), "sync-all must not import others' public resources"
         # Connect through the real TUI, then reuse its privately saved URL in CLI.
-        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\r")
             s.wait_for("helper.txt")
@@ -107,7 +107,7 @@ def main():
             s.wait_absent("Replace differing local files", timeout=20)
             s.wait_for("Downloaded: 1", timeout=20)
             assert (skill / "SKILL.md").read_text() == "newer local payload"
-            s.send(b"\x1b2")
+            s.send(b"\x1b3")
             s.wait_for("Remote projects")
             s.wait_absent("Remote projects · refreshing", timeout=20)
             s.click_text("1 session [private] sample-project", within=(60, 1, 60, 33))

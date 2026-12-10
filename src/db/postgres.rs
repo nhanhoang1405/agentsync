@@ -389,9 +389,14 @@ impl PostgresDatabase {
             .collect()
     }
 
-    /// Return every skill file visible to the current user, including content
-    /// needed by the terminal skill reader.
-    pub fn skills(&mut self, viewer_email: &str, agent: Archive) -> Result<Vec<StoredResource>> {
+    /// Return every file of one kind visible to the current user, including
+    /// content needed by the terminal reader.
+    pub fn resources(
+        &mut self,
+        viewer_email: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<StoredResource>> {
         let rows = self
             .client
             .query(
@@ -399,13 +404,13 @@ impl PostgresDatabase {
                 SELECT scope, project_key, path, content, content_sha256, visibility,
                        author_email, source_modified_at, sync_version
                 FROM agentsync_resources
-                WHERE agent = $1 AND kind = 'skills'
+                WHERE agent = $1 AND kind = $3
                   AND (visibility = 'public' OR author_email = $2)
                 ORDER BY author_email, scope, project_key, path
                 "#,
-                &[&agent.as_str(), &viewer_email],
+                &[&agent.as_str(), &viewer_email, &kind.as_str()],
             )
-            .context("could not download remote skills")?;
+            .with_context(|| format!("could not download remote {kind}"))?;
 
         rows.into_iter()
             .map(|row| {
@@ -418,7 +423,7 @@ impl PostgresDatabase {
                     scope,
                     project_key: row.get(1),
                     resource: RemoteResource {
-                        kind: ResourceKind::Skills,
+                        kind,
                         path: row.get(2),
                         content: row.get(3),
                         sha256: row.get(4),

@@ -15,13 +15,20 @@ use super::{clipboard::TextClipboard, output::Output, widgets as ui};
 use crate::{
     config::Config,
     model::{Scope, Visibility},
-    service::{self, PullRequest, PushRequest, RemoteSkillView, SkillView},
+    service::{self, InstructionSetView, PullRequest, PushRequest, RemoteSkillView, SkillView},
 };
+
+/// Browser panes: local and remote skills, `AGENTS.md` files, then histories.
+const PANES: usize = 6;
+/// First pane of the History tab, which has no file reader.
+const HISTORY: usize = 4;
 
 #[derive(Clone)]
 enum Item {
     Local(SkillView),
     Remote(RemoteSkillView),
+    /// Local `AGENTS.md` files when `author_email` is `None`, else archived ones.
+    Instructions(InstructionSetView),
     Project(service::HistoryProject),
 }
 impl Item {
@@ -32,6 +39,13 @@ impl Item {
                 "{} [{}] {} ({}, v{})",
                 s.name, s.scope, s.author_email, s.visibility, s.sync_version
             ),
+            Self::Instructions(set) => match &set.author_email {
+                None => format!("{} [{}]", set.name, set.scope),
+                Some(author) => format!(
+                    "{} [{}] {author} ({}, v{})",
+                    set.name, set.scope, set.visibility, set.sync_version
+                ),
+            },
             Self::Project(p) => format!(
                 "{} {} [{}] {}{}",
                 p.sessions,
@@ -67,6 +81,29 @@ impl Item {
                 s.sync_version,
                 s.files.len()
             ),
+            Self::Instructions(set) => {
+                let location = match (&set.author_email, set.scope) {
+                    (Some(author), _) => format!("Author: {author} | v{}", set.sync_version),
+                    (None, Scope::Global) => "~/.codex/AGENTS.md ($CODEX_HOME)".into(),
+                    (None, Scope::Project) => set.project_path.clone().unwrap_or_default(),
+                };
+                let actions = if set.author_email.is_some() {
+                    "F7: pull these files into this device\nDelete: remove them from the archive (author only)"
+                } else {
+                    "F6: push these files"
+                };
+                format!(
+                    "{} [{}]\n{location}\n{} AGENTS.md {}\n\nEnter or Right: expand\nSelect a file to read it.\n{actions}",
+                    set.name,
+                    set.scope,
+                    set.files.len(),
+                    if set.files.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                )
+            }
             Self::Project(_) => self.label(),
         }
     }
@@ -88,6 +125,7 @@ enum Action {
     Pull(PullRequest),
     Visibility(service::HistoryProject, Visibility),
     RemoveSkill(RemoteSkillView),
+    RemoveInstructions(InstructionSetView),
     RemoveProject(service::HistoryProject),
 }
 enum Update {
@@ -111,7 +149,7 @@ struct Geometry {
     tabs: Vec<Rect>,
     buttons: Vec<Rect>,
     browser: Rect,
-    browsers: [Rect; 4],
+    browsers: [Rect; PANES],
     output: Rect,
     field: Rect,
     apply: Rect,
@@ -146,8 +184,8 @@ impl Browser {
     }
 }
 pub struct App {
-    browsers: [Browser; 4],
-    refreshes: [Option<Refresh>; 4],
+    browsers: [Browser; PANES],
+    refreshes: [Option<Refresh>; PANES],
     cancellation: Option<crate::operation::Cancellation>,
     config: Option<Config>,
     tab: usize,
@@ -234,7 +272,11 @@ impl App {
                         .map(|items| items.into_iter().map(Item::Local).collect()),
                     1 => service::list_remote_skills(config.as_ref().unwrap())
                         .map(|items| items.into_iter().map(Item::Remote).collect()),
-                    2 => service::local_projects()
+                    2 => service::list_instructions()
+                        .map(|items| items.into_iter().map(Item::Instructions).collect()),
+                    3 => service::list_remote_instructions(config.as_ref().unwrap())
+                        .map(|items| items.into_iter().map(Item::Instructions).collect()),
+                    4 => service::local_projects()
                         .map(|v| v.into_iter().map(Item::Project).collect()),
                     _ => service::remote_projects(config.as_ref().unwrap())
                         .map(|v| v.into_iter().map(Item::Project).collect()),
@@ -245,7 +287,7 @@ impl App {
     }
     fn poll_refresh(&mut self) -> bool {
         let mut changed = false;
-        for pane in 0..4 {
+        for pane in 0..PANES {
             let Some(rx) = &self.refreshes[pane] else {
                 continue;
             };
@@ -279,7 +321,7 @@ impl App {
             }
         }
         if changed {
-            let (local, remote) = self.browsers.split_at_mut(3);
+            let (local, remote) = self.browsers.split_at_mut(HISTORY + 1);
             let visibility: std::collections::HashMap<_, _> = remote[0]
                 .items
                 .iter()
@@ -288,7 +330,7 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            for item in &mut local[2].items {
+            for item in &mut local[HISTORY].items {
                 if let Item::Project(p) = item {
                     p.visibility = visibility.get(&p.key).copied().unwrap_or_default();
                 }
@@ -323,6 +365,7 @@ impl App {
                 | Action::Pull(..)
                 | Action::Visibility(..)
                 | Action::RemoveSkill(..)
+                | Action::RemoveInstructions(..)
                 | Action::RemoveProject(..)
         ) || (matches!(action, Action::Refresh) && self.tab % 2 == 1);
         if needs_connection && self.config.is_none() {
@@ -350,6 +393,10 @@ impl App {
                     let files = service::remove_remote_skill(connected()?, &skill)?;
                     Ok(Update::Done(format!("Removed skill {} from the archive ({files} files). Local copies are kept.", skill.name), None))
                 }
+                Action::RemoveInstructions(set) => {
+                    let files = service::remove_remote_instructions(connected()?, &set)?;
+                    Ok(Update::Done(format!("Removed {files} AGENTS.md files of {} from the archive. Local files are kept.", set.name), None))
+                }
                 Action::RemoveProject(project) => {
                     let sessions = service::remove_remote_project(connected()?, &project)?;
                     Ok(Update::Done(format!("Removed project {} and {sessions} sessions from the archive. Local transcripts are kept.", project.name), None))
@@ -359,7 +406,7 @@ impl App {
                 Action::Pull(mut request) => {
                     if request.scope==Scope::Project && request.project_root.is_none() {
                         request.project_root=Some(service::list_projects()?.into_iter().find(|p|Some(&p.key)==request.project_key.as_ref())
-                            .ok_or_else(||anyhow::anyhow!("Open the checkout for this project before pulling its skills"))?.path);
+                            .ok_or_else(||anyhow::anyhow!("Open the checkout for this project before pulling into it"))?.path);
                     }
                     let result = service::pull(connected()?, request.clone())?;
                     let confirmation = (result.conflicts > 0).then_some(request);
@@ -423,7 +470,7 @@ impl App {
         });
     }
     fn reset_remote(&mut self) {
-        for pane in [1, 3] {
+        for pane in (1..PANES).step_by(2) {
             self.browsers[pane] = Browser::default();
             self.refreshes[pane] = None;
         }
@@ -445,7 +492,11 @@ impl App {
     }
     fn preview(&mut self) {
         let text = self.selected_row().map_or_else(
-            || "No items. F3 refreshes; / filters by name, author or file path.".into(),
+            || match self.tab {
+                2 => "No AGENTS.md files found.\nGlobal: ~/.codex/AGENTS.md ($CODEX_HOME).\nProjects: AGENTS.md at the root or in subfolders of projects used with Claude Code.\nF3 refreshes.".into(),
+                3 => "No archived AGENTS.md files. F5 syncs local ones; F3 refreshes.".into(),
+                _ => "No items. F3 refreshes; / filters by name, author or file path.".into(),
+            },
             |row| match row.node {
                 tree::Node::File(index) => self.browsers[self.tab].items[row.item].files().unwrap()
                     [index]
@@ -588,7 +639,7 @@ impl App {
         self.action(Action::Refresh);
     }
     fn activate(&mut self) {
-        if self.tab < 2 && !self.toggle_branch() {
+        if self.tab < HISTORY && !self.toggle_branch() {
             self.focus_output = true;
         }
     }
@@ -599,19 +650,28 @@ impl App {
         match i {
             0 => self.main_sync(),
             1 => {
-                if let Some(Item::Local(s)) = self.selected() {
-                    self.action(Action::Push(PushRequest {
+                let request = match self.selected() {
+                    Some(Item::Local(s)) => PushRequest {
                         scope: s.scope,
                         project_root: s.project_path.clone(),
                         project_key: Some(s.project_key.clone()),
                         resource: "skills".into(),
                         skill_name: Some(s.name.clone()),
-                    }));
-                }
+                    },
+                    Some(Item::Instructions(set)) if set.author_email.is_none() => PushRequest {
+                        scope: set.scope,
+                        project_root: set.project_path.clone(),
+                        project_key: Some(set.project_key.clone()),
+                        resource: "instructions".into(),
+                        skill_name: None,
+                    },
+                    _ => return,
+                };
+                self.action(Action::Push(request));
             }
             2 => {
-                if let Some(Item::Remote(s)) = self.selected() {
-                    self.action(Action::Pull(PullRequest {
+                let request = match self.selected() {
+                    Some(Item::Remote(s)) => PullRequest {
                         scope: s.scope,
                         project_root: None,
                         project_key: Some(s.project_key.clone()),
@@ -619,8 +679,19 @@ impl App {
                         author: Some(s.author_email.clone()),
                         skill_name: Some(s.name.clone()),
                         overwrite: false,
-                    }));
-                }
+                    },
+                    Some(Item::Instructions(set)) if set.author_email.is_some() => PullRequest {
+                        scope: set.scope,
+                        project_root: None,
+                        project_key: Some(set.project_key.clone()),
+                        resource: "instructions".into(),
+                        author: set.author_email.clone(),
+                        skill_name: None,
+                        overwrite: false,
+                    },
+                    _ => return,
+                };
+                self.action(Action::Pull(request));
             }
             3 => self.configure(),
             4 => {
@@ -643,7 +714,16 @@ impl App {
                 }
                 Action::RemoveSkill(skill.clone())
             }
-            (3, Some(Item::Project(project))) => {
+            (3, Some(Item::Instructions(set))) => {
+                if email.is_some_and(|email| {
+                    !email.is_empty() && set.author_email.as_deref() != Some(email)
+                }) {
+                    self.status = "Only the author can remove these AGENTS.md files.".into();
+                    return;
+                }
+                Action::RemoveInstructions(set.clone())
+            }
+            (5, Some(Item::Project(project))) => {
                 if project.shared_by.is_some() {
                     self.status = "Only the project owner can remove its sessions.".into();
                     return;
@@ -651,7 +731,7 @@ impl App {
                 Action::RemoveProject(project.clone())
             }
             _ => {
-                self.status = "Select a remote skill or remote project to remove.".into();
+                self.status = "Select a remote skill, AGENTS.md set or project to remove.".into();
                 return;
             }
         };
@@ -786,7 +866,7 @@ impl App {
             match key.code {
                 K::Char('1') => self.switch(0),
                 K::Char('2') => self.switch(2),
-                K::Char('3') => self.switch(2),
+                K::Char('3') => self.switch(HISTORY),
                 _ => {}
             }
             return false;
@@ -812,14 +892,15 @@ impl App {
         match key.code {
             K::Tab | K::BackTab => {
                 let backward = key.code == K::BackTab;
-                if self.tab >= 2 {
-                    self.focus_browser(5 - self.tab);
+                let local = self.tab & !1;
+                if self.tab >= HISTORY {
+                    self.focus_browser(self.tab ^ 1);
                 } else if self.focus_output {
-                    self.focus_browser(if backward { 1 } else { 0 });
-                } else if (self.tab == 1) != backward {
+                    self.focus_browser(local + usize::from(backward));
+                } else if (self.tab % 2 == 1) != backward {
                     self.focus_output = true;
                 } else {
-                    self.focus_browser(1 - self.tab);
+                    self.focus_browser(self.tab ^ 1);
                 }
             }
             K::F(1) => {
@@ -1099,7 +1180,8 @@ mod tests {
                 "F1 Help",
                 "F2 Config",
                 "Alt+1 Skills",
-                "Alt+2 History",
+                "Alt+2 AGENTS.md",
+                "Alt+3 History",
                 "^Q Quit",
             ] {
                 assert!(
@@ -1290,7 +1372,7 @@ mod tests {
         let mut app = App::empty(Some(Config::from_url(
             "sqlite:///agentsync-test-missing/old.db".into(),
         )));
-        app.browsers[3].items = vec![Item::Project(service::HistoryProject {
+        app.browsers[5].items = vec![Item::Project(service::HistoryProject {
             key: "k".into(),
             name: "old".into(),
             sessions: 1,
@@ -1307,7 +1389,7 @@ mod tests {
             )))
             .unwrap();
         app.poll();
-        assert!(app.browsers[3].items.is_empty());
+        assert!(app.browsers[5].items.is_empty());
         assert_eq!(
             app.config.as_ref().unwrap().database_url,
             "sqlite:///agentsync-test-missing/new.db"
@@ -1406,13 +1488,13 @@ mod tree_tests {
             shared_by: shared_by.map(Into::into),
         };
         let mut app = App::empty(None);
-        app.focus_browser(3);
-        app.browsers[3].replace(vec![Item::Project(project(Some("other@example.com")))]);
+        app.focus_browser(5);
+        app.browsers[5].replace(vec![Item::Project(project(Some("other@example.com")))]);
         app.key(KeyEvent::new(K::Delete, M::NONE));
         assert!(app.dialog.is_none());
         assert!(app.status.contains("Only the project owner"));
 
-        app.browsers[3].replace(vec![Item::Project(project(None))]);
+        app.browsers[5].replace(vec![Item::Project(project(None))]);
         app.key(KeyEvent::new(K::Delete, M::NONE));
         assert!(matches!(
             app.dialog,
@@ -1424,10 +1506,126 @@ mod tree_tests {
         assert!(app.dialog.is_none());
 
         // Local items are never removed from the archive.
-        app.focus_browser(2);
-        app.browsers[2].replace(vec![Item::Project(project(None))]);
+        app.focus_browser(4);
+        app.browsers[4].replace(vec![Item::Project(project(None))]);
         app.key(KeyEvent::new(K::Delete, M::NONE));
         assert!(app.dialog.is_none());
+    }
+    fn instructions(author: Option<&str>) -> InstructionSetView {
+        InstructionSetView {
+            id: format!("{author:?}:project:app"),
+            name: "app".into(),
+            scope: Scope::Project,
+            project_key: "git-app".into(),
+            project_path: Some("/work/app".into()),
+            author_email: author.map(Into::into),
+            visibility: Visibility::Private,
+            sync_version: 2,
+            files: vec![
+                service::SkillFileView {
+                    path: "AGENTS.md".into(),
+                    title: "AGENTS.md".into(),
+                    content: "root rules".into(),
+                },
+                service::SkillFileView {
+                    path: "docs/AGENTS.md".into(),
+                    title: "docs/AGENTS.md".into(),
+                    content: "docs rules".into(),
+                },
+            ],
+        }
+    }
+    #[test]
+    fn agents_tab_sits_between_skills_and_history() {
+        let mut app = App::empty(None);
+        app.key(KeyEvent::new(K::Char('2'), M::ALT));
+        assert_eq!(app.tab, 2);
+        let text = super::tests::render_for_tree(&mut app, 72, 26);
+        for label in ["Local AGENTS.md", "Remote AGENTS.md", "No AGENTS.md files"] {
+            assert!(text.contains(label), "{label}\n{text}");
+        }
+        app.key(KeyEvent::new(K::Char('3'), M::ALT));
+        assert_eq!(app.tab, HISTORY);
+        let text = super::tests::render_for_tree(&mut app, 72, 26);
+        assert!(text.contains("Local projects"), "{text}");
+        // Tab labels are hit targets for the same tabs.
+        let agents = app.geometry.tabs[1];
+        app.mouse(event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: agents.x + 2,
+            row: agents.y,
+            modifiers: M::NONE,
+        });
+        assert_eq!(app.tab, 2);
+        app.key(KeyEvent::new(K::Char('1'), M::ALT));
+        assert_eq!(app.tab, 0);
+    }
+    #[test]
+    fn agents_files_open_in_the_reader_and_push_pull_or_remove_their_scope() {
+        let mut app = App::empty(None);
+        app.switch(2);
+        app.browsers[2].replace(vec![Item::Instructions(instructions(None))]);
+        app.select(0);
+        assert!(app.output.copy(0).contains("F6: push these files"));
+        app.key(KeyEvent::new(K::Right, M::NONE));
+        app.key(KeyEvent::new(K::Down, M::NONE));
+        app.key(KeyEvent::new(K::Down, M::NONE));
+        assert_eq!(app.output.copy(0), "root rules");
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        assert!(text.contains("File: AGENTS.md"), "{text}");
+
+        // Without a database the push waits behind the connection dialog.
+        app.key(KeyEvent::new(K::F(6), M::NONE));
+        assert!(matches!(
+            app.pending,
+            Some(Action::Push(ref request)) if request.resource == "instructions"
+                && request.project_root.as_deref() == Some("/work/app")
+                && request.skill_name.is_none()
+        ));
+        app.key(KeyEvent::new(K::Esc, M::NONE));
+
+        // Tab cycles local -> remote -> reader within the tab.
+        app.key(KeyEvent::new(K::Tab, M::NONE));
+        assert_eq!(app.tab, 3);
+        app.key(KeyEvent::new(K::Tab, M::NONE));
+        assert!(app.focus_output);
+        app.key(KeyEvent::new(K::Tab, M::NONE));
+        assert_eq!((app.tab, app.focus_output), (2, false));
+        app.key(KeyEvent::new(K::BackTab, M::SHIFT));
+        assert_eq!((app.tab, app.focus_output), (2, true));
+        app.key(KeyEvent::new(K::BackTab, M::SHIFT));
+        assert_eq!((app.tab, app.focus_output), (3, false));
+
+        app.browsers[3].replace(vec![Item::Instructions(instructions(Some(
+            "me@example.com",
+        )))]);
+        app.select(0);
+        app.key(KeyEvent::new(K::F(7), M::NONE));
+        assert!(matches!(
+            app.pending,
+            Some(Action::Pull(ref request)) if request.resource == "instructions"
+                && request.author.as_deref() == Some("me@example.com")
+        ));
+        app.key(KeyEvent::new(K::Esc, M::NONE));
+        // F6 on an archived set does nothing.
+        app.key(KeyEvent::new(K::F(6), M::NONE));
+        assert!(app.dialog.is_none());
+
+        app.config = Some(Config {
+            email: "other@example.com".into(),
+            ..Config::from_url("sqlite:///agentsync-test-missing/a.db".into())
+        });
+        app.key(KeyEvent::new(K::Delete, M::NONE));
+        assert!(app.dialog.is_none());
+        assert!(app.status.contains("Only the author"));
+        app.config.as_mut().unwrap().email = "me@example.com".into();
+        app.key(KeyEvent::new(K::Delete, M::NONE));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Remove(Action::RemoveInstructions(_)))
+        ));
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        assert!(text.contains("Remove the AGENTS.md files of app"), "{text}");
     }
     #[test]
     fn skill_tree_opens_individual_files_and_navigates_parents() {

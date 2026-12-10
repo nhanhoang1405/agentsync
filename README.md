@@ -1,6 +1,6 @@
 # AgentSync
 
-A Rust terminal app for browsing and synchronizing Claude Code skills and conversation history. Navigate with arrows, Tab, Enter, and the mouse. AgentSync uses your terminal's colors and works with PostgreSQL, SQLite, MySQL, MariaDB, and libSQL/Turso.
+A Rust terminal app for browsing and synchronizing Claude Code skills, `AGENTS.md` instruction files and conversation history. Navigate with arrows, Tab, Enter, and the mouse. AgentSync uses your terminal's colors and works with PostgreSQL, SQLite, MySQL, MariaDB, and libSQL/Turso.
 
 ## Run
 
@@ -71,23 +71,23 @@ If a PostgreSQL or MySQL/MariaDB server's certificate is not trusted, the TUI as
 
 | Control | Action |
 | --- | --- |
-| Alt+1 / Alt+2 | Skills / history |
+| Alt+1 / Alt+2 / Alt+3 | Skills / AGENTS.md / history |
 | Tab / Shift+Tab | Cycle the visible panes or dialog controls |
 | Arrows / Enter / Esc | Navigate, open, go back, or dismiss a dialog |
 | F2 | Change or clear the database connection |
-| F5 | Sync all skills and sessions |
+| F5 | Sync all skills, AGENTS.md files and sessions |
 | Ctrl+S | Sync all from any workbench tab |
-| F6 / F7 | Push local skill / pull remote skill |
+| F6 / F7 | Push the selected local skill or AGENTS.md set / pull the selected remote one |
 | F8 | Toggle visibility of the selected History project (private by default) |
-| Delete | Remove your selected remote skill or remote project from the archive, after confirmation |
-| F3 / `/` | Refresh / filter by name, scope, or author |
+| Delete | Remove your selected remote skill, AGENTS.md set or project from the archive, after confirmation |
+| F3 / `/` | Refresh / filter by name, scope, author or file path |
 | Ctrl+A / Shift+arrows / Ctrl+C | Select all / select text / copy |
 | Ctrl+V / Ctrl+Z / Ctrl+Y | Paste / undo / redo in editable fields |
 | F1 | Help |
 | Esc during sync | Cancel and roll back the current sync |
 | Ctrl+Q | Quit the TUI after its current operation |
 
-The Skills tab stacks the local and remote trees beside one reader. Each tree scrolls independently. Hidden files and metadata files stay out of the browser and still sync. Enter or Right expands skill folders. Selecting a file loads that file in the plain-text reader. F6 and F7 synchronize the entire skill. History lists local projects on the left and remote projects on the right. Each project occupies one line with its Claude Code session count. F8 shares or hides the project name and count with other authors in the same database. Transcripts stay private and continue to sync. Delete removes your own selected remote skill (all files and saved versions) or remote project (its sessions, including their copies in the global archive) from the database after a confirmation. Local copies are kept. Sync does not upload them again until one of their files changes after the removal, or until the skill or session reaches the archive again from an explicit push or another device's newer edit. Both tabs retain their last results in memory while refreshing.
+The Skills tab stacks the local and remote trees beside one reader. Each tree scrolls independently. Hidden files and metadata files stay out of the browser and still sync. Enter or Right expands skill folders. Selecting a file loads that file in the plain-text reader. F6 and F7 synchronize the entire skill. The AGENTS.md tab uses the same layout: one entry for the global file and one per project, expanding to the project's `AGENTS.md` files; F6 and F7 push or pull all files of the selected entry. History lists local projects on the left and remote projects on the right. Each project occupies one line with its Claude Code session count. F8 shares or hides the project name and count with other authors in the same database. Transcripts stay private and continue to sync. Delete removes your own selected remote skill (all files and saved versions), remote AGENTS.md set (every archived file of that scope), or remote project (its sessions, including their copies in the global archive) from the database after a confirmation. Local copies are kept. Sync does not upload them again until one of their files changes after the removal, or until the skill or session reaches the archive again from an explicit push or another device's newer edit. Every tab retains its last results in memory while refreshing.
 
 ### Mouse
 
@@ -103,14 +103,14 @@ Ctrl+V reads the desktop clipboard when available and falls back to the internal
 
 ## Sync skills and sessions
 
-`agentsync sync-all` synchronizes your own skills and histories in both directions. It uses the same connection as the TUI, prints upload, download, metadata, unchanged, and conflict counts, and exits nonzero on failure. The TUI runs sync operations in the background while you browse.
+`agentsync sync-all` synchronizes your own skills, `AGENTS.md` files and histories in both directions. It uses the same connection as the TUI, prints upload, download, metadata, unchanged, and conflict counts, and exits nonzero on failure. The TUI runs sync operations in the background while you browse.
 
-| Scope | Skills | History |
-| --- | --- | --- |
-| Global | `$CLAUDE_CONFIG_DIR/skills` (excluding Claude-managed `.system` and `synced`) | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` and each session's `subagents/` and `tool-results/` files |
-| Project | `.claude/skills` | Sessions recorded under the project |
+| Scope | Skills | AGENTS.md | History |
+| --- | --- | --- | --- |
+| Global | `$CLAUDE_CONFIG_DIR/skills` (excluding Claude-managed `.system` and `synced`) | `$CODEX_HOME/AGENTS.md` | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` and each session's `subagents/` and `tool-results/` files |
+| Project | `.claude/skills` | `AGENTS.md` at the project root and in subfolders | Sessions recorded under the project |
 
-`CLAUDE_CONFIG_DIR` defaults to `~/.claude`.
+`CLAUDE_CONFIG_DIR` defaults to `~/.claude` and `CODEX_HOME` to `~/.codex`. Project `AGENTS.md` discovery skips hidden folders, nested Git repositories and `node_modules`, `target`, `dist`, `vendor`, `venv` and `__pycache__`. New `AGENTS.md` files are archived as private, in the same namespace earlier versions used for them, so existing archived copies sync again.
 
 Projects come from the working directories recorded in Claude Code transcripts and the current directory. The Git remote identifies matching checkouts across devices, with a directory-name fallback. Each transcript keeps its original JSONL format.
 
@@ -168,7 +168,7 @@ AGENTSYNC_TEST_LIBSQL_URL='http://127.0.0.1:8081' python3 scripts/libsql_smoke.p
 
 - `src/main.rs` handles command-line dispatch and `src/background.rs` runs scheduled sync.
 - `src/tui/` handles terminal setup, workbench navigation, dialogs, and clipboard.
-- `src/agent/` handles Claude Code file layout and resource I/O.
+- `src/agent/` handles Claude Code and `AGENTS.md` file layout and resource I/O.
 - `src/history.rs` reads Claude Code JSONL transcripts.
 - `src/service.rs` implements sync, archive visibility, and shared project browsing.
 - `src/db/` and `migrations/` implement storage for each database.

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ClaudeAdapter, WriteOutcome},
+    agent::{ClaudeAdapter, InstructionsAdapter, WriteOutcome},
     config::{Config, config_path, open_lock},
     db::{Database, ListFilter},
     history::{
@@ -53,6 +53,23 @@ pub struct SkillFileView {
     pub path: String,
     pub title: String,
     pub content: String,
+}
+
+/// The `AGENTS.md` files of one scope: the global file or one project's files.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstructionSetView {
+    pub id: String,
+    pub name: String,
+    pub scope: Scope,
+    pub project_key: String,
+    /// The local checkout, when this device has one.
+    pub project_path: Option<String>,
+    /// The archive author; `None` for local files.
+    pub author_email: Option<String>,
+    pub visibility: Visibility,
+    pub sync_version: i64,
+    pub files: Vec<SkillFileView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,12 +130,14 @@ pub const ARCHIVED_SESSIONS: &str = "";
 
 struct Workspace {
     claude: ClaudeAdapter,
+    instructions: InstructionsAdapter,
 }
 
 impl Workspace {
     fn new() -> Result<Self> {
         Ok(Self {
             claude: ClaudeAdapter::new()?,
+            instructions: InstructionsAdapter::new()?,
         })
     }
 
@@ -164,7 +183,11 @@ impl Workspace {
         context: &SyncContext,
         selection: ResourceSelection,
     ) -> Result<Vec<LocalResource>> {
-        Ok(self.claude.discover(context, selection)?.resources)
+        let mut discovery = self.claude.discover(context, selection)?;
+        if selection.includes(ResourceKind::Instructions) {
+            self.instructions.discover(context, &mut discovery)?;
+        }
+        Ok(discovery.resources)
     }
 
     fn write(
@@ -173,7 +196,12 @@ impl Workspace {
         resource: &RemoteResource,
         result: &mut SyncResult,
     ) -> Result<()> {
-        result.record(self.claude.write(context, resource)?);
+        result.record(match resource.kind {
+            ResourceKind::Instructions => self.instructions.write(context, resource)?,
+            ResourceKind::Skills | ResourceKind::Histories => {
+                self.claude.write(context, resource)?
+            }
+        });
         Ok(())
     }
 }
@@ -424,6 +452,147 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
     Ok(skills.into_values().collect())
 }
 
+/// Local `AGENTS.md` files: the global file, then each known project's files.
+pub fn list_instructions() -> Result<Vec<InstructionSetView>> {
+    let workspace = Workspace::new()?;
+    let mut sets = Vec::new();
+    let global = global_context(workspace.claude.home());
+    let mut contexts = vec![global];
+    for root in workspace.roots()? {
+        contexts.push(project::context(Scope::Project, Some(&root), None)?);
+    }
+    for context in contexts {
+        let files = workspace
+            .discover(&context, ResourceSelection::Instructions)?
+            .into_iter()
+            .filter_map(|resource| {
+                let content = String::from_utf8(resource.content).ok()?;
+                Some(SkillFileView {
+                    title: resource.path.clone(),
+                    path: resource.path,
+                    content,
+                })
+            })
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            continue;
+        }
+        let project = context.scope == Scope::Project;
+        sets.push(InstructionSetView {
+            id: format!("{}:{}", context.scope, context.project_root.display()),
+            name: instruction_set_name(&context),
+            scope: context.scope,
+            project_key: context.project_key.clone(),
+            project_path: project.then(|| context.project_root.display().to_string()),
+            author_email: None,
+            visibility: Visibility::Private,
+            sync_version: 0,
+            files: sorted_instruction_files(files),
+        });
+    }
+    Ok(sets)
+}
+
+/// Archived `AGENTS.md` files grouped by author and scope. Projects are named
+/// after a local checkout or the name recorded with their sessions.
+pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetView>> {
+    let workspace = Workspace::new()?;
+    let (config, mut database) = connected_database(config)?;
+    let mut names = BTreeMap::new();
+    for (_, key, name, _, _) in database.projects(&config.email)? {
+        names.entry(key).or_insert(name);
+    }
+    for root in workspace.roots()? {
+        let context = project::context(Scope::Project, Some(&root), None)?;
+        names.insert(context.project_key.clone(), instruction_set_name(&context));
+    }
+    let mut sets = BTreeMap::new();
+    for stored in database.instructions(&config.email)? {
+        let resource = stored.resource;
+        verify_remote(&resource)?;
+        let Ok(content) = String::from_utf8(resource.content) else {
+            continue;
+        };
+        let key = format!(
+            "{}:{}:{}",
+            resource.author_email, stored.scope, stored.project_key
+        );
+        let name = match stored.scope {
+            Scope::Global => "Global".to_owned(),
+            Scope::Project => names.get(&stored.project_key).cloned().unwrap_or_else(|| {
+                format!(
+                    "project {}",
+                    stored.project_key.chars().take(12).collect::<String>()
+                )
+            }),
+        };
+        let set = sets
+            .entry(key.clone())
+            .or_insert_with(|| InstructionSetView {
+                id: key,
+                name,
+                scope: stored.scope,
+                project_key: stored.project_key,
+                project_path: None,
+                author_email: Some(resource.author_email),
+                visibility: resource.visibility,
+                sync_version: resource.sync_version,
+                files: Vec::new(),
+            });
+        set.sync_version = set.sync_version.max(resource.sync_version);
+        set.files.push(SkillFileView {
+            title: resource.path.clone(),
+            path: resource.path,
+            content,
+        });
+    }
+    Ok(sets
+        .into_values()
+        .map(|mut set| {
+            set.files = sorted_instruction_files(set.files);
+            set
+        })
+        .collect())
+}
+
+/// Remove the user's archived `AGENTS.md` files for one scope. Local files
+/// stay; sync skips them until they are edited after the removal.
+pub fn remove_remote_instructions(config: &Config, set: &InstructionSetView) -> Result<usize> {
+    let _lock = sync_lock()?;
+    let (config, mut db) = connected_database(config)?;
+    if set.author_email.as_deref() != Some(config.email.as_str()) {
+        bail!("Only the author can remove these instructions from the archive");
+    }
+    db.transaction(|db| {
+        db.remove_instructions(
+            &config.email,
+            set.scope,
+            &set.project_key,
+            std::time::SystemTime::now(),
+        )
+    })
+}
+
+fn instruction_set_name(context: &SyncContext) -> String {
+    match context.scope {
+        Scope::Global => "Global".into(),
+        Scope::Project => context
+            .project_root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// Root file first, then nested files by path.
+fn sorted_instruction_files(mut files: Vec<SkillFileView>) -> Vec<SkillFileView> {
+    files.sort_by(|left, right| {
+        (left.path.contains('/'), &left.path).cmp(&(right.path.contains('/'), &right.path))
+    });
+    files
+}
+
 pub fn list_sessions(project_path: &str) -> Result<Vec<SessionSummary>> {
     let workspace = Workspace::new()?;
     let sessions = workspace.sessions()?;
@@ -474,7 +643,7 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
         let mut local = workspace.discover(&context, selection)?;
         filter_local_skill(&mut local, request.skill_name.as_deref())?;
         let mut local = latest_local(local);
-        let previous = if selection == ResourceSelection::Skills {
+        let previous = if selection != ResourceSelection::Histories {
             latest_remote(database.pull(
                 &config.email,
                 &config.email,
@@ -577,7 +746,7 @@ pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<Sync
     })
 }
 
-/// Synchronize owned skills and histories, preserving existing visibility.
+/// Synchronize owned skills, `AGENTS.md` files and histories, preserving existing visibility.
 pub fn sync_all(config: &Config) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
@@ -592,7 +761,11 @@ pub fn sync_all(config: &Config) -> Result<SyncResult> {
     database.transaction(|database| {
         let mut total = SyncResult::default();
         for context in contexts {
-            for selection in [ResourceSelection::Skills, ResourceSelection::Histories] {
+            for selection in [
+                ResourceSelection::Skills,
+                ResourceSelection::Instructions,
+                ResourceSelection::Histories,
+            ] {
                 let result = sync_context(&workspace, &config, database, &context, selection)
                     .with_context(|| {
                         format!(
@@ -712,7 +885,7 @@ fn sync_context(
 
 type ResourceMap<T> = BTreeMap<(&'static str, String), T>;
 
-/// The removal a local file falls under: its skill or Claude session.
+/// The removal a local file falls under: its skill, Claude session or `AGENTS.md` file.
 fn removal_group(
     resource_kind: ResourceKind,
     path: &str,
@@ -729,6 +902,11 @@ fn removal_group(
         ResourceKind::Histories => {
             session_id(path).map(|id| (resource_kind, String::new(), id.to_owned()))
         }
+        ResourceKind::Instructions => Some((
+            resource_kind,
+            context.database_project_key().to_owned(),
+            path.to_owned(),
+        )),
     }
 }
 
@@ -798,7 +976,7 @@ fn sync_lock() -> Result<fs::File> {
 
 fn resource_key(kind: ResourceKind, path: &str) -> (&'static str, String) {
     let path = match kind {
-        ResourceKind::Skills => path.to_owned(),
+        ResourceKind::Skills | ResourceKind::Instructions => path.to_owned(),
         ResourceKind::Histories => history_key(path),
     };
     (kind.as_str(), path)
@@ -1104,7 +1282,8 @@ fn sync_selection(value: &str) -> Result<ResourceSelection> {
     match value {
         "skills" => Ok(ResourceSelection::Skills),
         "histories" | "history" => Ok(ResourceSelection::Histories),
-        "all" => bail!("select skills or histories in the app"),
+        "instructions" => Ok(ResourceSelection::Instructions),
+        "all" => bail!("select skills, instructions or histories in the app"),
         _ => bail!("unknown resource type `{value}`"),
     }
 }
@@ -1203,6 +1382,7 @@ mod tests {
             removal(ResourceKind::Skills, "edited"),
             removal(ResourceKind::Skills, "pushed"),
             removal(ResourceKind::Histories, "s1"),
+            removal(ResourceKind::Instructions, "AGENTS.md"),
         ];
         let mut local = latest_local(vec![
             at(50, ResourceKind::Skills, "skills/old/SKILL.md"),
@@ -1218,6 +1398,7 @@ mod tests {
             ),
             at(50, ResourceKind::Histories, "claude/projects/p/s2.jsonl"),
             at(50, ResourceKind::Histories, "claude/history.jsonl"),
+            at(50, ResourceKind::Instructions, "AGENTS.md"),
         ]);
         let remote = latest_remote(vec![crate::model::RemoteResource {
             kind: ResourceKind::Skills,
@@ -1243,8 +1424,9 @@ mod tests {
     }
 
     #[test]
-    fn only_skill_and_history_sync_is_accepted() {
-        assert!(sync_selection("instructions").is_err());
+    fn only_skill_instruction_and_history_sync_is_accepted() {
+        assert!(sync_selection("instructions").is_ok());
+        assert!(sync_selection("all").is_err());
         assert!(sync_selection("tools").is_err());
     }
 

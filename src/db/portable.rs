@@ -363,9 +363,14 @@ impl PortableDatabase {
             .bind(agent.as_str()).bind(context.scope.as_str()).bind(context.database_project_key()).bind(kind.map(ResourceKind::as_str)).bind(kind.map(ResourceKind::as_str)).bind(author).bind(viewer).fetch_all(&mut self.connection))?;
         rows.iter().map(remote).collect()
     }
-    pub fn skills(&mut self, viewer: &str, agent: Archive) -> Result<Vec<StoredResource>> {
-        let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind='skills' AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path")
-            .bind(agent.as_str()).bind(viewer).fetch_all(&mut self.connection))?;
+    pub fn resources(
+        &mut self,
+        viewer: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<StoredResource>> {
+        let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path")
+            .bind(agent.as_str()).bind(kind.as_str()).bind(viewer).fetch_all(&mut self.connection))?;
         rows.iter()
             .map(|row| {
                 Ok(StoredResource {

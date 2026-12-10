@@ -93,7 +93,7 @@ fn contract(url: &str) {
         .unwrap();
     assert_eq!(histories[0].visibility, Visibility::Private);
     assert_eq!(
-        db.skills("other@example.com", Archive::Skills)
+        db.resources("other@example.com", Archive::Skills, ResourceKind::Skills)
             .unwrap()
             .len(),
         1
@@ -130,7 +130,12 @@ fn sqlite_persists_binary_content_versions_timestamps_and_visibility() {
     let mut db = PortableDatabase::connect(&url, None).unwrap();
     db.migrate().unwrap();
     assert_eq!(db.author_identity().unwrap(), "sqlite@local");
-    assert_eq!(db.skills("sqlite@local", Archive::Skills).unwrap().len(), 1);
+    assert_eq!(
+        db.resources("sqlite@local", Archive::Skills, ResourceKind::Skills)
+            .unwrap()
+            .len(),
+        1
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -177,7 +182,7 @@ fn sqlite_rolls_back_a_batch_when_one_resource_is_invalid() {
         .is_err()
     );
     assert!(
-        db.skills("sqlite@local", Archive::Skills)
+        db.resources("sqlite@local", Archive::Skills, ResourceKind::Skills)
             .unwrap()
             .is_empty()
     );

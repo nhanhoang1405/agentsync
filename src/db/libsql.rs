@@ -340,9 +340,14 @@ impl LibsqlDatabase {
             data.iter().map(remote).collect()
         })
     }
-    pub fn skills(&mut self, viewer: &str, agent: Archive) -> Result<Vec<StoredResource>> {
+    pub fn resources(
+        &mut self,
+        viewer: &str,
+        agent: Archive,
+        kind: ResourceKind,
+    ) -> Result<Vec<StoredResource>> {
         self.with_stream(async {
-            let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind='skills' AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path",params![agent.as_str(),viewer]).await?;
+            let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path",params![agent.as_str(),kind.as_str(),viewer]).await?;
             data.iter().map(|row| Ok(StoredResource {scope:scope(row,8)?,project_key:text(row,9)?,resource:remote(row)?})).collect()
         })
     }

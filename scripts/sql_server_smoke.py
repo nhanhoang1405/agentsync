@@ -14,7 +14,7 @@ URL = os.environ["AGENTSYNC_TEST_MYSQL_URL"]
 def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sql-server-") as directory:
         home, project, skill, session = fixture(directory)
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -26,7 +26,7 @@ def main():
         assert "Downloaded: 2" in sync()
         assert (skill / "helper.txt").read_text() == "helper payload\n"
         assert session.is_file()
-        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")
@@ -48,7 +48,7 @@ def main():
             assert (skill / "helper.txt").read_text() == "helper payload\n"
             saved_env = {**env, "AGENTSYNC_DATABASE_URL": "", "XDG_CONFIG_HOME": str(s.config_dir)}
             assert "Uploaded: 0" in subprocess.check_output([BINARY, "sync-all"], env=saved_env, cwd=project, text=True)
-            s.send(b"\x1b2")
+            s.send(b"\x1b3")
             s.wait_for("Remote projects")
             s.wait_absent("Remote projects · refreshing", timeout=20)
             s.click_text("1 session [private] sample-project", within=(60, 1, 60, 33))

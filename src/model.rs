@@ -62,6 +62,8 @@ impl fmt::Display for Scope {
 pub enum ResourceKind {
     Skills,
     Histories,
+    /// `AGENTS.md` instruction files.
+    Instructions,
 }
 
 impl ResourceKind {
@@ -69,6 +71,7 @@ impl ResourceKind {
         match self {
             Self::Skills => "skills",
             Self::Histories => "histories",
+            Self::Instructions => "instructions",
         }
     }
 }
@@ -86,6 +89,7 @@ impl FromStr for ResourceKind {
         match value {
             "skills" => Ok(Self::Skills),
             "histories" => Ok(Self::Histories),
+            "instructions" => Ok(Self::Instructions),
             _ => bail!("unknown resource kind `{value}`"),
         }
     }
@@ -95,6 +99,7 @@ impl FromStr for ResourceKind {
 pub enum ResourceSelection {
     Skills,
     Histories,
+    Instructions,
     #[default]
     All,
 }
@@ -104,7 +109,9 @@ impl ResourceSelection {
         self == Self::All
             || matches!(
                 (self, kind),
-                (Self::Skills, ResourceKind::Skills) | (Self::Histories, ResourceKind::Histories)
+                (Self::Skills, ResourceKind::Skills)
+                    | (Self::Histories, ResourceKind::Histories)
+                    | (Self::Instructions, ResourceKind::Instructions)
             )
     }
 
@@ -112,15 +119,17 @@ impl ResourceSelection {
         match self {
             Self::Skills => Some(ResourceKind::Skills),
             Self::Histories => Some(ResourceKind::Histories),
+            Self::Instructions => Some(ResourceKind::Instructions),
             Self::All => None,
         }
     }
 
-    /// The archive namespace holding this selection.
+    /// The archive namespace holding this selection. `AGENTS.md` files share
+    /// the skills namespace, where earlier versions archived them.
     pub fn archive(self) -> Archive {
         match self {
             Self::Histories => Archive::Histories,
-            Self::Skills | Self::All => Archive::Skills,
+            Self::Skills | Self::Instructions | Self::All => Archive::Skills,
         }
     }
 }

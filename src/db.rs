@@ -5,8 +5,8 @@ mod postgres;
 mod url;
 
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
-    SyncContext, Visibility, session_id, skill_name,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary,
+    Scope, StoredResource, SyncContext, Visibility, session_id, skill_name,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -212,7 +212,51 @@ impl Database {
     }
     /// Every skill file visible to `viewer`.
     pub fn skills(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
-        dispatch!(self, skills, viewer, Archive::Skills)
+        dispatch!(
+            self,
+            resources,
+            viewer,
+            Archive::Skills,
+            ResourceKind::Skills
+        )
+    }
+    /// Every `AGENTS.md` file visible to `viewer`.
+    pub fn instructions(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
+        let kind = ResourceKind::Instructions;
+        dispatch!(
+            self,
+            resources,
+            viewer,
+            ResourceSelection::Instructions.archive(),
+            kind
+        )
+    }
+    /// Delete the `AGENTS.md` files of one of `author`'s scopes and record each
+    /// removal. Returns the number of files deleted.
+    pub fn remove_instructions(
+        &mut self,
+        author: &str,
+        scope: Scope,
+        project_key: &str,
+        removed_at: SystemTime,
+    ) -> Result<usize> {
+        let archive = ResourceSelection::Instructions.archive();
+        let kind = ResourceKind::Instructions;
+        let rows: Vec<_> = dispatch!(self, resource_paths, author, archive, kind)?
+            .into_iter()
+            .filter(|(row_scope, key, _)| *row_scope == scope && key == project_key)
+            .collect();
+        let deleted = dispatch!(self, delete_resources, author, archive, kind, &rows)?;
+        let names: Vec<_> = rows.into_iter().map(|(_, key, path)| (key, path)).collect();
+        dispatch!(
+            self,
+            record_removals,
+            author,
+            kind,
+            &names,
+            micros(removed_at)?
+        )?;
+        Ok(deleted)
     }
     pub fn list(&mut self, filter: ListFilter<'_>) -> Result<Vec<ResourceSummary>> {
         dispatch!(self, list, filter)
@@ -520,6 +564,41 @@ mod transaction_tests {
         let projects: Vec<_> = db.projects(&author)?.into_iter().map(|row| row.1).collect();
         assert_eq!(projects, ["two"]);
 
+        // AGENTS.md files share the skills archive; removal covers one scope.
+        let instructions = Archive::Skills;
+        let agents = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| file(ResourceKind::Instructions, path))
+                .collect::<Vec<_>>()
+        };
+        db.push(
+            &author,
+            instructions,
+            &global,
+            Visibility::Private,
+            &agents(&["AGENTS.md"]),
+        )?;
+        db.push(
+            &author,
+            instructions,
+            &project,
+            Visibility::Private,
+            &agents(&["AGENTS.md", "docs/AGENTS.md"]),
+        )?;
+        assert_eq!(db.instructions(&author)?.len(), 3);
+        assert_eq!(db.skills(&author)?.len(), 1, "kinds stay apart");
+        assert_eq!(
+            db.remove_instructions(&author, Scope::Project, "one", removed_at)?,
+            2
+        );
+        let left: Vec<_> = db
+            .instructions(&author)?
+            .into_iter()
+            .map(|row| (row.scope, row.resource.path))
+            .collect();
+        assert_eq!(left, [(Scope::Global, "AGENTS.md".to_owned())]);
+
         let mut removals: Vec<_> = db
             .removals(&author)?
             .into_iter()
@@ -529,7 +608,17 @@ mod transaction_tests {
         assert_eq!(
             removals,
             [
+                (
+                    ResourceKind::Instructions,
+                    "one".to_owned(),
+                    "AGENTS.md".to_owned()
+                ),
                 (ResourceKind::Skills, String::new(), "a".to_owned()),
+                (
+                    ResourceKind::Instructions,
+                    "one".to_owned(),
+                    "docs/AGENTS.md".to_owned()
+                ),
                 (ResourceKind::Histories, String::new(), "s1".to_owned()),
             ]
         );

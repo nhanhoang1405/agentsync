@@ -23,7 +23,7 @@ def main():
         home, project, skill, session = fixture(directory)
         archive = Path(directory) / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -47,7 +47,7 @@ def main():
         sync()
         assert session.is_file()
         # A relative URL saved by the TUI must still target the same archive in another cwd.
-        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")
@@ -122,16 +122,23 @@ def cross_device():
                                      {"type": "text", "text": "Claude fixture answer"}]}},
         ]
         claude_session.write_text("".join(json.dumps(row) + "\n" for row in messages))
+        codex = source / "codex"
+        agents = {codex / "AGENTS.md": "# Global rules\n", project / "AGENTS.md": "# Project rules\n",
+                  project / "docs/AGENTS.md": "# Docs rules\n", project / "node_modules/pkg/AGENTS.md": "ignored\n"}
+        for path, text in agents.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
         archive = root / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude),
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(codex),
                "XDG_CONFIG_HOME": str(source / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def command(*args, cwd=project, command_env=env):
             return subprocess.check_output([BINARY, *args], env=command_env, cwd=cwd, text=True)
 
-        # 3 global and 2 project skill files; 4 transcript files in each of the global and project scopes.
-        assert "Uploaded: 13" in command("sync-all")
+        # 3 global and 2 project skill files; 4 transcript files in each of the global and project
+        # scopes; the global AGENTS.md and 2 project AGENTS.md files.
+        assert "Uploaded: 16" in command("sync-all")
         assert "Uploaded: 0 | Downloaded: 0" in command("sync-all")
         scoped_skill.write_text("# Edited in Claude")
         stamp = time.time() + 10
@@ -144,6 +151,9 @@ def cross_device():
             for relative in companions:
                 assert histories.count((f"claude/projects/original-checkout/{relative}", "private")) == 2
             assert not any("memory" in path for path, _ in histories)
+            instructions = db.execute("SELECT agent, scope, path, visibility FROM agentsync_resources WHERE kind='instructions' ORDER BY scope, path").fetchall()
+            assert instructions == [("codex", "global", "AGENTS.md", "private"), ("codex", "project", "AGENTS.md", "private"),
+                                    ("codex", "project", "docs/AGENTS.md", "private")], instructions
             assert db.execute("SELECT path FROM agentsync_resources WHERE path LIKE '%/scoped/SKILL.md'").fetchall() == [
                 (".claude/skills/scoped/SKILL.md",),
             ]
@@ -156,7 +166,8 @@ def cross_device():
         (checkout / ".git/config").write_text(git_config)
         dest_claude = destination / "claude"
         dest_claude.mkdir()
-        dest_env = {**env, "CLAUDE_CONFIG_DIR": str(dest_claude),
+        dest_codex = destination / "codex"
+        dest_env = {**env, "CLAUDE_CONFIG_DIR": str(dest_claude), "CODEX_HOME": str(dest_codex),
                     "AGENTSYNC_BACKGROUND": "on", "AGENTSYNC_CLIPBOARD": "internal"}
 
         with TuiSession(BINARY, env=dest_env, cwd=checkout) as session:
@@ -173,7 +184,20 @@ def cross_device():
             assert not (dest_claude / "projects/original-checkout").exists()
             assert (checkout / ".claude/skills/scoped/SKILL.md").read_text() == "# Edited in Claude"
             assert (dest_claude / "skills/claude-skill/SKILL.md").read_text() == "# Claude skill"
+            assert (dest_codex / "AGENTS.md").read_text() == "# Global rules\n"
+            assert (checkout / "AGENTS.md").read_text() == "# Project rules\n"
+            assert (checkout / "docs/AGENTS.md").read_text() == "# Docs rules\n"
+            assert not (checkout / "node_modules").exists()
+            # Alt+2 lists the AGENTS.md files; their content opens in the reader.
             session.send(b"\x1b2")
+            session.wait_for("Local AGENTS.md")
+            session.wait_for("Global [global] sqlite@local (private")
+            session.click_text("renamed-checkout [project]", within=(0, 1, 48, 17))
+            session.wait_for("docs/")
+            session.send(b"\x1b[B\x1b[B")
+            session.wait_for("# Project rules")
+            session.wait_for("File: AGENTS.md")
+            session.send(b"\x1b3")
             session.wait_for("renamed-checkout")
             session.wait_for("2 sessions [private] renamed-checkout")
             session.wait_absent("Remote projects · refreshing", timeout=20)

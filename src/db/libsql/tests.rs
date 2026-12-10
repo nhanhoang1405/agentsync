@@ -95,7 +95,7 @@ fn libsql_storage_contract() {
         .unwrap();
     assert_eq!(private[0].visibility, Visibility::Private);
     assert_eq!(
-        db.skills("other@example.com", Archive::Skills)
+        db.resources("other@example.com", Archive::Skills, ResourceKind::Skills)
             .unwrap()
             .len(),
         1

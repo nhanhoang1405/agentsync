@@ -15,6 +15,7 @@ All notable changes to AgentSync are documented in this file.
 - TLS CA certificate prompt when a PostgreSQL or MySQL/MariaDB server certificate is untrusted or the saved CA file is missing.
 - Claude Code session sync includes subagent transcripts and tool results, and restores sessions into the local checkout's Claude project folder on other devices.
 - Claude session titles (custom and generated).
+- AGENTS.md tab (Alt+2) and sync for the global `$CODEX_HOME/AGENTS.md` and each project's root and nested `AGENTS.md` files, with push, pull and archive removal. History moves to Alt+3.
 - Delete in the remote trees removes your own skill or project sessions from the archive. Removals are recorded so other devices do not upload unchanged local copies again.
 
 ### Changed

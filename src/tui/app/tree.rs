@@ -22,13 +22,15 @@ impl Item {
         match self {
             Self::Local(s) => Some(&s.files),
             Self::Remote(s) => Some(&s.files),
-            _ => None,
+            Self::Instructions(set) => Some(&set.files),
+            Self::Project(_) => None,
         }
     }
     fn tree_key(&self) -> String {
         match self {
             Self::Local(s) => s.id.clone(),
             Self::Remote(s) => s.id.clone(),
+            Self::Instructions(set) => set.id.clone(),
             Self::Project(p) => format!("{}:{}", p.shared_by.as_deref().unwrap_or(""), p.key),
         }
     }
