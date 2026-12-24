@@ -107,7 +107,13 @@ pub(super) fn sqlite_options(url: &str) -> Result<SqliteConnectOptions> {
     if options.get_filename() == Path::new(":memory:") {
         bail!("SQLite sync requires a file database");
     }
-    let path = std::path::absolute(options.get_filename())
+    let filename = options.get_filename();
+    // `sqlite:///C:/archive.db` names a drive, not a directory called `C:`.
+    let drive = filename
+        .to_str()
+        .filter(|_| cfg!(windows))
+        .and_then(drive_path);
+    let path = std::path::absolute(drive.map_or(filename, Path::new))
         .context("could not resolve SQLite database path")?;
     let create = !params
         .iter()
@@ -119,11 +125,52 @@ pub(super) fn sqlite_options(url: &str) -> Result<SqliteConnectOptions> {
         .busy_timeout(Duration::from_secs(10)))
 }
 
+/// The `C:/...` part of a `/C:/...` URL path.
+fn drive_path(path: &str) -> Option<&str> {
+    let path = path.strip_prefix('/')?;
+    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+        .then_some(path)
+}
+
+/// Encode a Windows path without `//`, after which URL parsers read `C:` as a
+/// host with an empty port and drop the colon.
+fn windows_sqlite_url(path: &str, query: &str) -> String {
+    // Verbatim paths (`\\?\`) accept only backslashes.
+    let path = if path.starts_with(r"\\?\") {
+        path.to_owned()
+    } else {
+        path.replace('\\', "/")
+    };
+    // A UNC path starts with two slashes, which would read as a URL authority.
+    let mut url = String::from(if path.starts_with('/') {
+        "sqlite://"
+    } else {
+        "sqlite:"
+    });
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:-_.~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("{url}?{query}")
+}
+
 /// Save absolute SQLite paths so changing the working directory does not select another archive.
 pub fn normalize_database_url(url: &str) -> Result<String> {
     validate_database_url(url)?;
     if url.starts_with("sqlite:") {
-        Ok(sqlite_options(url)?.to_url_lossy().to_string())
+        let options = sqlite_options(url)?;
+        if cfg!(windows) {
+            let path = options
+                .get_filename()
+                .to_str()
+                .context("SQLite database path is not valid Unicode")?;
+            let settings = options.clone().filename("db").to_url_lossy();
+            return Ok(windows_sqlite_url(path, settings.query().unwrap_or("")));
+        }
+        Ok(options.to_url_lossy().to_string())
     } else {
         Ok(url.to_owned())
     }
@@ -184,6 +231,23 @@ mod tests {
         let options = sqlite_options(&normalized).unwrap();
         assert!(options.get_filename().is_absolute());
         assert!(options.get_filename().ends_with("test archive?.db"));
+    }
+    #[test]
+    fn windows_paths_survive_the_url_round_trip() {
+        for (path, expected) in [
+            (r"C:\Users\me\my archive?.db", "C:/Users/me/my archive?.db"),
+            (r"D:\données\100%.db", "D:/données/100%.db"),
+            (r"\\server\share\a.db", "//server/share/a.db"),
+            (r"\\?\C:\long\a.db", r"\\?\C:\long\a.db"),
+        ] {
+            let url = windows_sqlite_url(path, "mode=rwc&cache=private");
+            // sqlx parses the URL and reads its serialized form.
+            let parsed = ::url::Url::parse(&url).unwrap();
+            let options = SqliteConnectOptions::from_url(&parsed).unwrap();
+            assert_eq!(options.get_filename(), Path::new(expected), "{url}");
+        }
+        assert_eq!(drive_path("/C:/a.db"), Some("C:/a.db"));
+        assert_eq!(drive_path("/tmp/a.db"), None);
     }
     #[test]
     fn mysql_checks_tls_identity_by_default_and_keeps_explicit_url_options() {

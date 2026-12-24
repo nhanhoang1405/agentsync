@@ -31,6 +31,7 @@ All notable changes to AgentSync are documented in this file.
 
 - Synced sessions now appear in `claude --resume` when a leftover folder from another device exists, or when Claude Code has never run in the local clone. Sessions already restored to the wrong folder are moved on the next sync.
 - Sessions from other devices are no longer restored into a parent directory's project.
+- SQLite archives at absolute paths, including saved connections, now open on Windows.
 
 ### Removed
 
