@@ -9,7 +9,8 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 use crate::model::LocalResource;
 
 pub use claude::ClaudeAdapter;
-pub(crate) use files::slash_path as archive_path;
+pub(crate) use claude::{is_session_id, project_directory_name};
+pub(crate) use files::{reject_symlink_ancestors, session_cwd, slash_path as archive_path};
 pub use instructions::InstructionsAdapter;
 
 #[derive(Debug, Default)]

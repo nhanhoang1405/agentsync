@@ -84,7 +84,70 @@ def main():
         assert failed.returncode != 0 and "integrity check" in failed.stderr
         assert not (skill / "helper.txt").exists()
     cross_device()
-    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, detached worker")
+    resume_and_expiry()
+    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker")
+
+
+def resume_and_expiry():
+    """Sessions stuck in another device's folder move to the clone; idle ones expire everywhere."""
+    with tempfile.TemporaryDirectory(prefix="agentsync-resume-") as directory:
+        root = Path(directory).resolve()
+        encode = lambda path: re.sub("[^a-zA-Z0-9]", "-", str(path))
+        stuck, idle = "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21", "1b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a22"
+        base = {**os.environ, "AGENTSYNC_DATABASE_URL": f"sqlite://{root / 'archive.db'}"}
+
+        def clone(path, name):
+            path.mkdir(parents=True)
+            subprocess.run(["git", "init", "--quiet", path], check=True)
+            subprocess.run(["git", "-C", path, "remote", "add", "origin", f"https://example.com/team/{name}.git"], check=True)
+            return path
+
+        def sync(device, cwd):
+            env = {**base, "CLAUDE_CONFIG_DIR": str(root / device / "claude"), "CODEX_HOME": str(root / device / "codex"),
+                   "XDG_CONFIG_HOME": str(root / device / "config")}
+            return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=cwd, text=True)
+
+        def write(device, folder, session, cwd, age_days=0):
+            path = root / device / "claude/projects" / encode(folder) / f"{session}.jsonl"
+            companion = path.with_suffix("") / "tool-results/out.txt"
+            companion.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"type": "user", "sessionId": session, "cwd": str(cwd), "message": {"content": "hi"}}) + "\n")
+            companion.write_text("output\n")
+            stamp = time.time() - age_days * 86400
+            for file in (path, companion):
+                os.utime(file, (stamp, stamp))
+            return path
+
+        app = clone(root / "one/Work/app", "app")
+        write("one", app, stuck, app)
+        assert "Expired" not in sync("one", app)
+        # The other device cloned the project elsewhere, never ran Claude in it, and an
+        # earlier version already restored the session into the first device's folder.
+        here = clone(root / "two/Projects/app", "app")
+        other = clone(root / "two/Projects/other", "other")
+        old_copy = write("two", app, stuck, app)
+        app.rename(root / "one/Work/moved")
+        output = sync("two", other)
+        assert "Relocated: 1" in output, output
+        restored = root / "two/claude/projects" / encode(here) / f"{stuck}.jsonl"
+        assert restored.is_file() and (restored.with_suffix("") / "tool-results/out.txt").is_file()
+        assert not old_copy.exists()
+        output = sync("two", other)
+        assert "Uploaded: 0 | Downloaded: 0" in output and "Relocated" not in output, output
+
+        # Idle for 31 days: removed here and in the archive, and not uploaded again.
+        expired = write("two", other, idle, other, age_days=31)
+        with sqlite3.connect(root / "archive.db") as db:
+            db.execute("UPDATE agentsync_resources SET source_modified_at=? WHERE path LIKE ?",
+                       (int((time.time() - 31 * 86400) * 1_000_000), f"%{stuck}%"))
+        output = sync("two", other)
+        assert "Expired: 1" in output, output
+        assert not expired.exists() and not expired.with_suffix("").exists()
+        assert restored.is_file(), "a session used recently on this device must stay"
+        with sqlite3.connect(root / "archive.db") as db:
+            assert db.execute("SELECT count(*) FROM agentsync_resources WHERE path LIKE ?", (f"%{idle}%",)).fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM agentsync_removed_resources WHERE name=?", (idle,)).fetchone()[0] == 1
+        assert "Expired" not in sync("two", other)
 
 
 def cross_device():
@@ -158,6 +221,8 @@ def cross_device():
                 (".claude/skills/scoped/SKILL.md",),
             ]
 
+        # The first sync filed the session under the checkout it was recorded in.
+        claude_session = fixture_session.parent / claude_session.name
         project.rename(source / "old-checkout")
         destination = root / "destination"
         checkout = destination / "renamed-checkout"

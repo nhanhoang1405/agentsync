@@ -63,6 +63,16 @@ const HISTORY_PROJECTS: &str = include_str!("db/history_projects.sql");
 pub type ProjectRow = (String, String, String, String, i64);
 /// Where a stored file lives: scope, project key and archive path.
 pub type ResourceLocation = (Scope, String, String);
+/// A stored transcript or companion file and when its session was last active there.
+#[derive(Clone, Debug)]
+pub struct SessionFile {
+    pub scope: Scope,
+    pub project_key: String,
+    pub path: String,
+    pub active_at: SystemTime,
+}
+/// A session file row: scope, project key, archive path and time in microseconds.
+pub type SessionFileRow = (Scope, String, String, i64);
 /// A stored removal: kind, project key, name and removal time in microseconds.
 pub type RemovalRow = (String, String, String, i64);
 
@@ -75,6 +85,11 @@ pub struct Removal {
     /// The skill name or Claude session id.
     pub name: String,
     pub removed_at: SystemTime,
+}
+
+fn from_micros(micros: i64) -> Result<SystemTime> {
+    let micros = u64::try_from(micros).context("invalid stored time")?;
+    Ok(UNIX_EPOCH + std::time::Duration::from_micros(micros))
 }
 
 fn micros(time: SystemTime) -> Result<i64> {
@@ -359,6 +374,49 @@ impl Database {
         )?;
         Ok(sessions.len())
     }
+    /// Every history file `author` archived, without its content.
+    pub fn session_files(&mut self, author: &str) -> Result<Vec<SessionFile>> {
+        dispatch!(self, session_files, author)?
+            .into_iter()
+            .map(|(scope, project_key, path, active_at)| {
+                Ok(SessionFile {
+                    scope,
+                    project_key,
+                    path,
+                    active_at: from_micros(active_at)?,
+                })
+            })
+            .collect()
+    }
+    /// Delete `author`'s sessions from every project and the global archive and
+    /// record their removal. Returns the number of files deleted.
+    pub fn remove_sessions(
+        &mut self,
+        author: &str,
+        sessions: &BTreeSet<String>,
+        removed_at: SystemTime,
+    ) -> Result<usize> {
+        let archive = Archive::Histories;
+        let kind = ResourceKind::Histories;
+        let rows: Vec<_> = dispatch!(self, resource_paths, author, archive, kind)?
+            .into_iter()
+            .filter(|(_, _, path)| session_id(path).is_some_and(|id| sessions.contains(id)))
+            .collect();
+        let deleted = dispatch!(self, delete_resources, author, archive, kind, &rows)?;
+        let names: Vec<_> = sessions
+            .iter()
+            .map(|id| (String::new(), id.clone()))
+            .collect();
+        dispatch!(
+            self,
+            record_removals,
+            author,
+            kind,
+            &names,
+            micros(removed_at)?
+        )?;
+        Ok(deleted)
+    }
     #[cfg(test)]
     fn resource_paths_for_test(&mut self, author: &str) -> Result<Vec<ResourceLocation>> {
         dispatch!(
@@ -373,12 +431,11 @@ impl Database {
         dispatch!(self, removals, author)?
             .into_iter()
             .map(|(kind, project_key, name, removed_at)| {
-                let micros = u64::try_from(removed_at).context("invalid removal time")?;
                 Ok(Removal {
                     kind: crate::model::parse_kind(&kind)?,
                     project_key,
                     name,
-                    removed_at: UNIX_EPOCH + std::time::Duration::from_micros(micros),
+                    removed_at: from_micros(removed_at)?,
                 })
             })
             .collect()
@@ -564,6 +621,22 @@ mod transaction_tests {
         let projects: Vec<_> = db.projects(&author)?.into_iter().map(|row| row.1).collect();
         assert_eq!(projects, ["two"]);
 
+        let files = db.session_files(&author)?;
+        assert_eq!(files.len(), 3);
+        for file in &files {
+            let age = removed_at
+                .duration_since(file.active_at)
+                .unwrap_or_default();
+            assert!(age < std::time::Duration::from_secs(60), "{file:?}");
+        }
+        assert_eq!(
+            db.remove_sessions(&author, &BTreeSet::from(["s2".to_owned()]), removed_at)?,
+            2
+        );
+        let left = db.session_files(&author)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, "claude/history.jsonl");
+
         // AGENTS.md files share the skills archive; removal covers one scope.
         let instructions = Archive::Skills;
         let agents = |paths: &[&str]| {
@@ -620,6 +693,7 @@ mod transaction_tests {
                     "docs/AGENTS.md".to_owned()
                 ),
                 (ResourceKind::Histories, String::new(), "s1".to_owned()),
+                (ResourceKind::Histories, String::new(), "s2".to_owned()),
             ]
         );
         Ok(())

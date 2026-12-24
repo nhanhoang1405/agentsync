@@ -11,14 +11,20 @@ use crossterm::{
 };
 
 pub fn summary(result: &SyncResult) -> String {
-    format!(
+    let mut text = format!(
         "Uploaded: {} | Downloaded: {} | Metadata: {} | Unchanged: {} | Conflicts: {}",
         result.uploaded,
         result.written,
         result.metadata_updated,
         result.unchanged,
         result.conflicts
-    )
+    );
+    for (label, count) in [("Relocated", result.relocated), ("Expired", result.expired)] {
+        if count > 0 {
+            text.push_str(&format!(" | {label}: {count}"));
+        }
+    }
+    text
 }
 
 struct TerminalGuard;

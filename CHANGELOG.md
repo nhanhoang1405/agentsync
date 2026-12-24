@@ -17,6 +17,7 @@ All notable changes to AgentSync are documented in this file.
 - Claude session titles (custom and generated).
 - AGENTS.md tab (Alt+2) and sync for the global `$CODEX_HOME/AGENTS.md` and each project's root and nested `AGENTS.md` files, with push, pull and archive removal. History moves to Alt+3.
 - Delete in the remote trees removes your own skill or project sessions from the archive. Removals are recorded so other devices do not upload unchanged local copies again.
+- Sessions with no activity on any device for 30 days are removed from the archive and from local disk on every sync.
 
 ### Changed
 
@@ -25,6 +26,11 @@ All notable changes to AgentSync are documented in this file.
 - Replaced the Tauri/web GUI with a Rust terminal interface and URL-only connection setup.
 - Preserved Postgres skill-version archives when synchronizing partial skill changes.
 - Limited legacy skill snapshot seeding to newly inserted versions so repeated schema initialization preserves history.
+
+### Fixed
+
+- Synced sessions now appear in `claude --resume` when a leftover folder from another device exists, or when Claude Code has never run in the local clone. Sessions already restored to the wrong folder are moved on the next sync.
+- Sessions from other devices are no longer restored into a parent directory's project.
 
 ### Removed
 

@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
@@ -23,7 +24,7 @@ use crate::{
         SyncContext, Visibility, session_id, sha256, skill_name, skill_path_parts,
         system_times_match,
     },
-    project,
+    project, sessions,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -123,6 +124,10 @@ pub struct SyncResult {
     pub metadata_updated: usize,
     pub conflicts: usize,
     pub unchanged: usize,
+    /// Sessions moved into the folder `claude --resume` reads for their checkout.
+    pub relocated: usize,
+    /// Sessions removed after 30 days without activity.
+    pub expired: usize,
     pub resources: Vec<ResourceSummary>,
 }
 
@@ -206,6 +211,57 @@ impl Workspace {
     }
 }
 
+/// Session housekeeping decided inside a sync transaction and applied to local
+/// files once it commits, so a cancelled sync leaves them alone.
+struct SessionPlan {
+    checkouts: Vec<sessions::Checkout>,
+    placements: HashMap<String, PathBuf>,
+    expired: BTreeSet<String>,
+    now: SystemTime,
+}
+
+impl SessionPlan {
+    /// Expire idle sessions in the archive and choose where the others belong.
+    fn prepare(workspace: &Workspace, config: &Config, database: &mut Database) -> Result<Self> {
+        let now = SystemTime::now();
+        let files = database.session_files(&config.email)?;
+        let local = sessions::local_sessions(&workspace.sessions_root())?;
+        let expired = sessions::expired(&files, &local, now);
+        if !expired.is_empty() {
+            database.remove_sessions(&config.email, &expired, now)?;
+        }
+        let names = database
+            .projects(&config.email)?
+            .into_iter()
+            .filter(|(author, ..)| *author == config.email)
+            .map(|(_, key, name, _, _)| (key, name))
+            .collect();
+        let checkouts = sessions::checkouts(&workspace.roots()?)?;
+        let placements = sessions::placements(&files, &names, &checkouts);
+        workspace.claude.place_sessions(placements.clone());
+        Ok(Self {
+            checkouts,
+            placements,
+            expired,
+            now,
+        })
+    }
+
+    fn apply(&self, workspace: &Workspace, result: &mut SyncResult) -> Result<()> {
+        let projects = workspace.sessions_root();
+        sessions::delete_expired(&projects, &self.expired, self.now)?;
+        result.expired = self.expired.len();
+        result.relocated =
+            sessions::relocate(&projects, &self.placements, &self.checkouts, |root| {
+                workspace.claude.local_project_directory(root)
+            })?;
+        if result.expired > 0 || result.relocated > 0 {
+            clear_session_cache();
+        }
+        Ok(())
+    }
+}
+
 impl SyncResult {
     fn record(&mut self, outcome: WriteOutcome) {
         match outcome {
@@ -221,6 +277,8 @@ impl SyncResult {
         self.metadata_updated += result.metadata_updated;
         self.conflicts += result.conflicts;
         self.unchanged += result.unchanged;
+        self.relocated += result.relocated;
+        self.expired += result.expired;
         self.resources.extend(result.resources);
     }
 }
@@ -352,7 +410,7 @@ pub fn remove_remote_skill(config: &Config, skill: &RemoteSkillView) -> Result<u
             skill.scope,
             &skill.project_key,
             &skill.name,
-            std::time::SystemTime::now(),
+            SystemTime::now(),
         )
     })
 }
@@ -365,9 +423,7 @@ pub fn remove_remote_project(config: &Config, project: &HistoryProject) -> Resul
     }
     let _lock = sync_lock()?;
     let (config, mut db) = connected_database(config)?;
-    db.transaction(|db| {
-        db.remove_project_sessions(&config.email, &project.key, std::time::SystemTime::now())
-    })
+    db.transaction(|db| db.remove_project_sessions(&config.email, &project.key, SystemTime::now()))
 }
 
 pub fn list_skills() -> Result<Vec<SkillView>> {
@@ -568,7 +624,7 @@ pub fn remove_remote_instructions(config: &Config, set: &InstructionSetView) -> 
             &config.email,
             set.scope,
             &set.project_key,
-            std::time::SystemTime::now(),
+            SystemTime::now(),
         )
     })
 }
@@ -734,31 +790,35 @@ pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<Sync
         request.project_key.as_deref(),
     )?;
     let _lock = sync_lock()?;
+    let workspace = Workspace::new()?;
     let (config, mut database) = connected_database(config)?;
-    database.transaction(|database| {
-        sync_context(
-            &Workspace::new()?,
+    let (plan, mut result) = database.transaction(|database| {
+        let plan = SessionPlan::prepare(&workspace, &config, database)?;
+        let result = sync_context(
+            &workspace,
             &config,
             database,
             &context,
             ResourceSelection::Histories,
-        )
-    })
+        )?;
+        Ok((plan, result))
+    })?;
+    plan.apply(&workspace, &mut result)?;
+    Ok(result)
 }
 
 /// Synchronize owned skills, `AGENTS.md` files and histories, preserving existing visibility.
 pub fn sync_all(config: &Config) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
-    // Projects run first so transcripts from other devices land in this
-    // checkout's Claude project directory before the global pass sees them.
     let mut contexts = Vec::new();
     for root in workspace.roots()? {
         contexts.push(project::context(Scope::Project, Some(&root), None)?);
     }
     contexts.push(global_context(workspace.claude.home()));
     let (config, mut database) = connected_database(config)?;
-    database.transaction(|database| {
+    let (plan, mut total) = database.transaction(|database| {
+        let plan = SessionPlan::prepare(&workspace, &config, database)?;
         let mut total = SyncResult::default();
         for context in contexts {
             for selection in [
@@ -777,8 +837,10 @@ pub fn sync_all(config: &Config) -> Result<SyncResult> {
                 total.add(result);
             }
         }
-        Ok(total)
-    })
+        Ok((plan, total))
+    })?;
+    plan.apply(&workspace, &mut total)?;
+    Ok(total)
 }
 
 fn sync_context(
@@ -1318,8 +1380,6 @@ fn path_belongs_to(candidate: &str, root: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use super::*;
 
     fn resource(kind: ResourceKind, path: &str) -> LocalResource {

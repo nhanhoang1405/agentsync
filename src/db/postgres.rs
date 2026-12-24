@@ -163,6 +163,22 @@ impl PostgresDatabase {
             .map(|row| Ok((parse_scope(row.get(0))?, row.get(1), row.get(2))))
             .collect()
     }
+    pub fn session_files(&mut self, author: &str) -> Result<Vec<super::SessionFileRow>> {
+        self.client
+            .query(
+                "SELECT scope, project_key, path,
+                        (EXTRACT(EPOCH FROM COALESCE(source_modified_at, updated_at)) * 1000000)::bigint
+                 FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind=$3",
+                &[
+                    &author,
+                    &Archive::Histories.as_str(),
+                    &ResourceKind::Histories.as_str(),
+                ],
+            )?
+            .iter()
+            .map(|row| Ok((parse_scope(row.get(0))?, row.get(1), row.get(2), row.get(3))))
+            .collect()
+    }
     pub fn delete_resources(
         &mut self,
         author: &str,

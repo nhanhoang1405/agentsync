@@ -12,4 +12,5 @@ pub mod model;
 pub mod operation;
 pub mod project;
 pub mod service;
+mod sessions;
 pub mod tui;

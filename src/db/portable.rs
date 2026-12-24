@@ -230,6 +230,26 @@ impl PortableDatabase {
                 .collect()
         })
     }
+    pub fn session_files(&mut self, author: &str) -> Result<Vec<super::SessionFileRow>> {
+        self.runtime.block_on(async {
+            sqlx::query("SELECT scope,project_key,path,COALESCE(source_modified_at,updated_at) FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?")
+                .bind(author)
+                .bind(Archive::Histories.as_str())
+                .bind(ResourceKind::Histories.as_str())
+                .fetch_all(&mut self.connection)
+                .await?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        scope(&text(row, 0)?)?,
+                        text(row, 1)?,
+                        text(row, 2)?,
+                        row.try_get(3)?,
+                    ))
+                })
+                .collect()
+        })
+    }
     pub fn delete_resources(
         &mut self,
         author: &str,

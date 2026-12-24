@@ -25,6 +25,8 @@ use crate::model::{
 
 pub struct ClaudeAdapter {
     home: PathBuf,
+    /// The checkout each archived session belongs to on this device.
+    placements: RefCell<HashMap<String, PathBuf>>,
 }
 
 impl ClaudeAdapter {
@@ -36,41 +38,52 @@ impl ClaudeAdapter {
                 .home_dir()
                 .join(".claude"),
         };
-        Ok(Self { home })
+        Ok(Self {
+            home,
+            placements: RefCell::default(),
+        })
     }
 }
 
 impl ClaudeAdapter {
-    /// Claude Code keys transcripts by an encoded working directory, so a
-    /// transcript from another device belongs in this checkout's directory.
-    fn session_destination(&self, context: &SyncContext, directory: &str, rest: &str) -> PathBuf {
-        let projects = self.home.join("projects");
-        let original = projects.join(directory);
-        if original.is_dir() {
-            return original.join(rest);
-        }
-        let session = rest.split('/').next().unwrap_or(rest);
-        let session = session.strip_suffix(".jsonl").unwrap_or(session);
-        if let Ok(entries) = fs::read_dir(&projects) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                    && (candidate.join(format!("{session}.jsonl")).is_file()
-                        || candidate.join(session).is_dir())
-                {
-                    return candidate.join(rest);
-                }
-            }
-        }
-        if context.scope == Scope::Project
-            && let Some(local) = self.local_project_directory(&context.project_root)
-        {
-            return projects.join(local).join(rest);
-        }
-        original.join(rest)
+    pub(crate) fn place_sessions(&self, placements: HashMap<String, PathBuf>) {
+        self.placements.replace(placements);
     }
 
-    fn local_project_directory(&self, root: &Path) -> Option<String> {
+    /// Claude Code lists only the sessions in the folder encoding the current
+    /// directory. Restore a transcript from another device into its checkout's
+    /// folder, or update the copy this device already has.
+    fn session_destination(&self, directory: &str, rest: &str) -> PathBuf {
+        let projects = self.home.join("projects");
+        let original = projects.join(directory);
+        let session = rest.split('/').next().unwrap_or(rest);
+        let session = session.strip_suffix(".jsonl").unwrap_or(session);
+        let holds_session = |folder: &PathBuf| {
+            folder.join(format!("{session}.jsonl")).is_file() || folder.join(session).is_dir()
+        };
+        let placed = self
+            .placements
+            .borrow()
+            .get(session)
+            .and_then(|root| self.local_project_directory(root))
+            .map(|name| projects.join(name));
+        let others = fs::read_dir(&projects)
+            .into_iter()
+            .flat_map(|entries| entries.flatten())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path());
+        placed
+            .clone()
+            .into_iter()
+            .chain([original.clone()])
+            .chain(others)
+            .find(holds_session)
+            .or(placed)
+            .unwrap_or(original)
+            .join(rest)
+    }
+
+    pub(crate) fn local_project_directory(&self, root: &Path) -> Option<String> {
         let name = project_directory_name(root);
         if name.len() <= MAX_DIRECTORY_NAME {
             return Some(name);
@@ -216,7 +229,7 @@ impl ClaudeAdapter {
                     .and_then(|path| path.split_once('/'))
                     .filter(|(_, rest)| valid_session_path(rest))
                     .context("invalid Claude history path")?;
-                Ok(self.session_destination(context, directory, rest))
+                Ok(self.session_destination(directory, rest))
             }
             _ => bail!("invalid Claude resource path"),
         }
@@ -288,7 +301,7 @@ fn is_managed_skill_directory(name: impl AsRef<std::ffi::OsStr>) -> bool {
     matches!(name.as_ref().to_str(), Some(".system" | "synced"))
 }
 
-fn is_session_id(name: &str) -> bool {
+pub(crate) fn is_session_id(name: &str) -> bool {
     name.len() == 36
         && name
             .chars()
@@ -367,6 +380,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let adapter = ClaudeAdapter {
             home: temporary.path().join("claude"),
+            placements: RefCell::default(),
         };
         for path in [
             "skills/mine/SKILL.md",
@@ -431,8 +445,12 @@ mod tests {
         fs::create_dir_all(&checkout).unwrap();
         let adapter = ClaudeAdapter {
             home: temporary.path().join("claude"),
+            placements: RefCell::default(),
         };
         let context = project(&checkout);
+        adapter.place_sessions(HashMap::from([(SESSION.to_owned(), checkout.clone())]));
+        // A leftover folder of the other device must not capture the session.
+        fs::create_dir_all(adapter.home.join("projects/-Users-other-code-app/memory")).unwrap();
         let local = project_directory_name(&checkout);
         let foreign = "-Users-other-code-app";
         let session = format!("claude/projects/{foreign}/{SESSION}.jsonl");
@@ -451,7 +469,14 @@ mod tests {
         let directory = adapter.home.join("projects").join(&local);
         assert!(directory.join(format!("{SESSION}.jsonl")).is_file());
         assert!(directory.join(SESSION).join("tool-results/a.txt").is_file());
-        assert!(!adapter.home.join("projects").join(foreign).exists());
+        assert!(
+            !adapter
+                .home
+                .join("projects")
+                .join(foreign)
+                .join(format!("{SESSION}.jsonl"))
+                .exists()
+        );
 
         // The global pass reuses the remapped directory instead of creating a copy.
         let global = SyncContext {
@@ -488,11 +513,12 @@ mod tests {
     }
 
     #[test]
-    fn existing_original_directories_are_kept_and_other_folders_are_ignored() {
+    fn sessions_without_a_local_checkout_keep_their_original_folder() {
         let temporary = tempfile::tempdir().unwrap();
         let checkout = temporary.path().join("app");
         let adapter = ClaudeAdapter {
             home: temporary.path().join("claude"),
+            placements: RefCell::default(),
         };
         let original = adapter.home.join("projects/original");
         fs::create_dir_all(original.join("memory")).unwrap();
