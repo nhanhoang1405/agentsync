@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 
-use agentsync::{background, config::Config, service, tui};
+use agentsync::{autostart, background, config::Config, service, tui};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
@@ -23,10 +23,14 @@ enum Command {
     SyncAll,
     /// Run scheduled sync in the foreground for a service manager
     Background,
-    /// Start the detached 30-minute sync worker
+    /// Start the detached worker, which syncs every 6 hours
     StartBackground,
     /// Request the worker to stop after its current operation
     StopBackground,
+    /// Start the worker now and at every login (Linux and Windows)
+    EnableAutostart,
+    /// Stop the worker and no longer start it at login
+    DisableAutostart,
 }
 
 fn run() -> Result<()> {
@@ -58,6 +62,22 @@ fn run() -> Result<()> {
                     "Background sync will stop."
                 } else {
                     "Background sync is already stopped."
+                }
+            );
+            Ok(())
+        }
+        Some(Command::EnableAutostart) => {
+            autostart::enable()?;
+            println!("Background sync is running and starts at login.");
+            Ok(())
+        }
+        Some(Command::DisableAutostart) => {
+            println!(
+                "{}",
+                if autostart::disable()? {
+                    "Background sync stopped and no longer starts at login."
+                } else {
+                    "Autostart is not enabled."
                 }
             );
             Ok(())

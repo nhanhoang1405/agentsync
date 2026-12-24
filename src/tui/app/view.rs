@@ -117,6 +117,15 @@ impl App {
                 self.focus_output && self.dialog.is_none(),
             );
         }
+        // The result of the last action comes first; the schedule fills what is left.
+        let room = rows[2].width as usize;
+        let schedule = Line::from(self.schedule.as_str());
+        if schedule.width() + 2 + Line::from(self.status.as_str()).width() <= room {
+            frame.render_widget(
+                Paragraph::new(schedule.style(ui::MUTED)).alignment(Alignment::Right),
+                rows[2],
+            );
+        }
         frame.render_widget(Paragraph::new(self.status.as_str()), rows[2]);
         let mut labels = vec![
             "F5 Sync",

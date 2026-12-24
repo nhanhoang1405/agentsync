@@ -1,6 +1,7 @@
 //! Application services shared by the terminal UI and CLI.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{ErrorKind, Write},
@@ -12,19 +13,20 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ClaudeAdapter, InstructionsAdapter, WriteOutcome},
+    agent::{ClaudeAdapter, InstructionsAdapter, WriteOutcome, is_managed_skill_path},
     config::{Config, config_path, open_lock},
     db::{Database, ListFilter},
     history::{
         ChatSession, SessionSummary, clear_session_cache, discover_sessions, read_session,
         validated_session_path,
     },
+    merge,
     model::{
-        LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Scope,
-        SyncContext, Visibility, session_id, sha256, skill_name, skill_path_parts,
+        LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Rows,
+        Scope, SyncContext, Visibility, session_id, sha256, skill_name, skill_path_parts,
         system_times_match,
     },
-    project, sessions,
+    project, schedule, sessions,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,9 +135,14 @@ pub struct SyncResult {
 
 pub const ARCHIVED_SESSIONS: &str = "";
 
+/// The prompt history every session on a device appends to.
+const PROMPT_HISTORY: &str = "claude/history.jsonl";
+
 struct Workspace {
     claude: ClaudeAdapter,
     instructions: InstructionsAdapter,
+    /// Files Git tracks in each project, read once per operation.
+    tracked: RefCell<HashMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl Workspace {
@@ -143,7 +150,23 @@ impl Workspace {
         Ok(Self {
             claude: ClaudeAdapter::new()?,
             instructions: InstructionsAdapter::new()?,
+            tracked: RefCell::default(),
         })
+    }
+
+    /// Git already carries tracked project files between devices. Syncing them
+    /// as well would replace one branch's version with another's.
+    fn tracked_by_git(&self, context: &SyncContext, kind: ResourceKind, path: &str) -> bool {
+        if context.scope == Scope::Global || kind == ResourceKind::Histories {
+            return false;
+        }
+        self.tracked
+            .borrow_mut()
+            .entry(context.project_root.clone())
+            .or_insert_with_key(|root| {
+                project::tracked_files(root, &[":(glob)**/AGENTS.md", ".claude/skills"])
+            })
+            .contains(path)
     }
 
     fn roots(&self) -> Result<BTreeSet<PathBuf>> {
@@ -192,6 +215,9 @@ impl Workspace {
         if selection.includes(ResourceKind::Instructions) {
             self.instructions.discover(context, &mut discovery)?;
         }
+        discovery
+            .resources
+            .retain(|resource| !self.tracked_by_git(context, resource.kind, &resource.path));
         Ok(discovery.resources)
     }
 
@@ -706,6 +732,7 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
                 archive,
                 &context,
                 selection.exact(),
+                Rows::Index,
             )?)
         } else {
             BTreeMap::new()
@@ -747,8 +774,14 @@ pub fn pull(config: &Config, request: PullRequest) -> Result<SyncResult> {
             selection.archive(),
             &context,
             selection.exact(),
+            Rows::Full,
         )?;
         filter_remote_skill(&mut remote, request.skill_name.as_deref())?;
+        let archived = remote.len();
+        remote.retain(|row| !workspace.tracked_by_git(&context, row.kind, &row.path));
+        if remote.is_empty() && archived > 0 {
+            bail!("Git tracks these files in this checkout; pull them with Git instead");
+        }
 
         let mut local_hashes = HashMap::<_, BTreeSet<_>>::new();
         for resource in workspace.discover(&context, selection)? {
@@ -808,7 +841,18 @@ pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<Sync
 }
 
 /// Synchronize owned skills, `AGENTS.md` files and histories, preserving existing visibility.
+/// Sync everything in both directions and remember when it last worked.
 pub fn sync_all(config: &Config) -> Result<SyncResult> {
+    let result = sync_everything(config);
+    let cancelled = crate::operation::check().is_err();
+    if !cancelled {
+        // The outcome matters more than the note about it.
+        let _ = schedule::record(&config.database_url, result.as_ref().err());
+    }
+    result
+}
+
+fn sync_everything(config: &Config) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
     let mut contexts = Vec::new();
@@ -851,14 +895,25 @@ fn sync_context(
     selection: ResourceSelection,
 ) -> Result<SyncResult> {
     let archive = selection.archive();
+    let mut result = SyncResult::default();
     let mut local = latest_local(workspace.discover(context, selection)?);
-    let remote = latest_remote(database.pull(
+    let mut listed = database.pull(
         &config.email,
         &config.email,
         archive,
         context,
         selection.exact(),
-    )?);
+        Rows::Index,
+    )?;
+    listed.retain(|row| !workspace.tracked_by_git(context, row.kind, &row.path));
+    if selection == ResourceSelection::Skills && context.scope == Scope::Global {
+        let managed: Vec<_> = listed
+            .extract_if(.., |row| is_managed_skill_path(&row.path))
+            .map(|row| (context.scope, String::new(), row.path))
+            .collect();
+        database.delete_files(&config.email, archive, ResourceKind::Skills, &managed)?;
+    }
+    let mut remote = latest_remote(listed);
     skip_removed(
         &mut local,
         &remote,
@@ -873,6 +928,15 @@ fn sync_context(
                 local.insert(key.clone(), existing);
             }
         }
+        merge_prompt_history(
+            workspace,
+            config,
+            database,
+            context,
+            &mut local,
+            &mut remote,
+            &mut result,
+        )?;
     }
     let mut uploads = Vec::new();
     for (key, resource) in &mut local {
@@ -885,38 +949,16 @@ fn sync_context(
             uploads.push((&*resource, visibility));
         }
     }
-    let mut result = SyncResult {
-        uploaded: database.push_with_visibility(&config.email, archive, context, &uploads)?,
-        ..SyncResult::default()
-    };
-    if selection == ResourceSelection::Skills {
-        for &(resource, visibility) in &uploads {
-            workspace.write(
-                context,
-                &RemoteResource {
-                    kind: resource.kind,
-                    path: resource.path.clone(),
-                    content: resource.content.clone(),
-                    sha256: resource.sha256(),
-                    visibility,
-                    author_email: config.email.clone(),
-                    sync_version: 0,
-                    modified_at: Some(resource.modified_at),
-                },
-                &mut result,
-            )?;
-        }
-    }
+    result.uploaded += database.push_with_visibility(&config.email, archive, context, &uploads)?;
     for (key, resource) in &remote {
         let direction = history_direction(local.get(key), Some(resource));
         match direction {
             HistoryDirection::Upload => {}
-            HistoryDirection::Unchanged if selection != ResourceSelection::Skills => {
-                result.unchanged += 1
-            }
-            HistoryDirection::Download | HistoryDirection::Unchanged => {
-                verify_remote(resource)?;
-                workspace.write(context, resource, &mut result)?;
+            HistoryDirection::Unchanged => result.unchanged += 1,
+            HistoryDirection::Download => {
+                let resource = database.fetch(&config.email, archive, context, resource)?;
+                verify_remote(&resource)?;
+                workspace.write(context, &resource, &mut result)?;
             }
         }
     }
@@ -943,6 +985,63 @@ fn sync_context(
     }
     result.resources = list_for_context(database, config, context, selection)?;
     Ok(result)
+}
+
+/// Combine the prompts of both copies when they differ. Every device appends to
+/// this file, so keeping only the newest copy would lose the others' prompts.
+fn merge_prompt_history(
+    workspace: &Workspace,
+    config: &Config,
+    database: &mut Database,
+    context: &SyncContext,
+    local: &mut ResourceMap<LocalResource>,
+    remote: &mut ResourceMap<RemoteResource>,
+    result: &mut SyncResult,
+) -> Result<()> {
+    let key = resource_key(ResourceKind::Histories, PROMPT_HISTORY);
+    let (Some(mine), Some(theirs)) = (local.get(&key), remote.get(&key)) else {
+        return Ok(());
+    };
+    if mine.sha256() == theirs.sha256 {
+        return Ok(());
+    }
+    let archive = ResourceSelection::Histories.archive();
+    let theirs = database.fetch(&config.email, archive, context, theirs)?;
+    verify_remote(&theirs)?;
+    // Read the file again: open sessions keep appending to it.
+    let current = fs::read(&mine.source)
+        .with_context(|| format!("could not read {}", mine.source.display()))?;
+    let merged = merge::prompts(&current, &theirs.content);
+    let modified_at = match &theirs.modified_at {
+        Some(modified_at) if merged == theirs.content => *modified_at,
+        _ if merged == current => mine.modified_at,
+        _ => SystemTime::now(),
+    };
+    if merged != current {
+        let resource = RemoteResource {
+            content: merged.clone(),
+            sha256: sha256(&merged),
+            modified_at: Some(modified_at),
+            ..theirs.clone()
+        };
+        workspace.write(context, &resource, result)?;
+    }
+    if merged != theirs.content {
+        let resource = LocalResource {
+            content: merged,
+            modified_at,
+            ..mine.clone()
+        };
+        result.uploaded += database.push_with_visibility(
+            &config.email,
+            archive,
+            context,
+            &[(&resource, Visibility::Private)],
+        )?;
+    }
+    local.remove(&key);
+    remote.remove(&key);
+    Ok(())
 }
 
 type ResourceMap<T> = BTreeMap<(&'static str, String), T>;

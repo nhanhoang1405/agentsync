@@ -107,7 +107,7 @@ Ctrl+V reads the desktop clipboard when available and falls back to the internal
 
 | Scope | Skills | AGENTS.md | History |
 | --- | --- | --- | --- |
-| Global | `$CLAUDE_CONFIG_DIR/skills` (excluding Claude-managed `.system` and `synced`) | `$CODEX_HOME/AGENTS.md` | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` and each session's `subagents/` and `tool-results/` files |
+| Global | `$CLAUDE_CONFIG_DIR/skills` (excluding Claude-managed `.system`, `synced` and `.trash`) | `$CODEX_HOME/AGENTS.md` | `$CLAUDE_CONFIG_DIR/history.jsonl`, `$CLAUDE_CONFIG_DIR/projects/*/*.jsonl` and each session's `subagents/` and `tool-results/` files |
 | Project | `.claude/skills` | `AGENTS.md` at the project root and in subfolders | Sessions recorded under the project |
 
 `CLAUDE_CONFIG_DIR` defaults to `~/.claude` and `CODEX_HOME` to `~/.codex`. Project `AGENTS.md` discovery skips hidden folders, nested Git repositories and `node_modules`, `target`, `dist`, `vendor`, `venv` and `__pycache__`. New `AGENTS.md` files are archived as private, in the same namespace earlier versions used for them, so existing archived copies sync again.
@@ -120,19 +120,25 @@ Claude Code lists sessions by the folder under `projects/` named after the worki
 
 Sessions with no activity on any device for 30 days are deleted from the archive **and from this device** on every sync, including their subagent transcripts and tool results. Activity is the newest modification time of any of the session's files. The removal is recorded, so other devices do not upload the session again. This applies even if Claude Code's `cleanupPeriodDays` is longer. `history.jsonl` is kept.
 
-Missing files copy in either direction. When contents differ, the newest modification time wins, with the remote copy winning ties. Existing skill visibility is kept. New skills default to private and history is always private. Apart from expired sessions, deleting a local file does not delete it remotely; use Delete in the remote tree for that. Individual pull prompts before overwriting conflicting local skill files. Paths, symlinks, and SHA-256 hashes are checked during restore. Cancel rolls back the active SQL transaction and restores changed local files. A cancellation during a database request takes effect when the request returns. Once commit starts, the operation finishes.
+Files that Git tracks in a checkout are left to Git: sync skips tracked `AGENTS.md` and `.claude/skills` files, so it never replaces one branch's version with another's. They are also hidden from the local lists.
+
+Missing files copy in either direction. When contents differ, the newest modification time wins, with the remote copy winning ties. `history.jsonl` is merged line by line instead, so prompts typed on different devices are all kept. Sync compares hashes first and downloads only the files that changed. Existing skill visibility is kept. New skills default to private and history is always private. Apart from expired sessions, deleting a local file does not delete it remotely; use Delete in the remote tree for that. Individual pull prompts before overwriting conflicting local skill files. Paths, symlinks, and SHA-256 hashes are checked during restore. Cancel rolls back the active SQL transaction and restores changed local files. A cancellation during a database request takes effect when the request returns. Once commit starts, the operation finishes.
 
 ### Background sync
 
-Once a connection is configured, opening AgentSync starts one detached worker per config directory. It runs the same `sync-all` operation every 30 minutes, starting 30 minutes after launch. Ctrl+Q closes the TUI while the worker continues. Logs go to `background.log` next to `config.toml`.
+Once a connection is configured, opening AgentSync starts one detached worker per config directory. It runs the same `sync-all` operation once 6 hours have passed since the last successful sync, including one started with F5 or `sync-all`. Time spent asleep or switched off counts, so an overdue sync runs as soon as the worker starts or the device wakes. A failed sync is retried after 15 minutes. Ctrl+Q closes the TUI while the worker continues. The status bar shows the last sync, the next one and whether a worker is running. Logs go to `background.log` and the last result to `sync-status.json`, both next to `config.toml`.
 
 ```sh
 agentsync start-background  # Start the worker without opening the TUI.
 agentsync stop-background   # Stop after any current sync finishes.
 agentsync background        # Run in the foreground for a service manager.
+agentsync enable-autostart  # Start the worker now and at every login.
+agentsync disable-autostart # Undo enable-autostart and stop the worker.
 ```
 
-The worker inherits environment variables from the process that starts it. Restart it to pick up environment changes. Use `AGENTSYNC_BACKGROUND=off agentsync` to open the TUI without starting a worker. After a reboot, open AgentSync or start the worker again.
+The worker inherits environment variables from the process that starts it. Restart it to pick up environment changes. Use `AGENTSYNC_BACKGROUND=off agentsync` to open the TUI without starting a worker. 
+
+`enable-autostart` installs a systemd user service on Linux and a scheduled task on Windows. It uses the saved connection, so connect in the TUI first. On Linux, the service keeps the current `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` and `AGENTSYNC_TLS_CA_CERT`. Credentials from the environment, such as `TURSO_AUTH_TOKEN`, are not copied into it; save them with the URL instead. Run the command again after moving the executable. Without autostart, open AgentSync or start the worker again after a reboot.
 
 ## Validate
 
@@ -143,6 +149,7 @@ cargo test --locked
 cargo build --locked
 python3 scripts/tui_smoke.py
 python3 scripts/sqlite_smoke.py
+python3 scripts/worker_smoke.py
 ```
 
 The Unix smoke tests use isolated agent homes and a pseudo-terminal. SQLite needs no external server.
@@ -168,7 +175,8 @@ AGENTSYNC_TEST_LIBSQL_URL='http://127.0.0.1:8081' python3 scripts/libsql_smoke.p
 
 ## Code layout
 
-- `src/main.rs` handles command-line dispatch and `src/background.rs` runs scheduled sync.
+- `src/main.rs` handles command-line dispatch, `src/background.rs` runs the worker, `src/schedule.rs` decides when a sync is due and `src/autostart.rs` starts the worker at login.
+- `src/merge.rs` merges files that several devices append to.
 - `src/tui/` handles terminal setup, workbench navigation, dialogs, and clipboard.
 - `src/agent/` handles Claude Code and `AGENTS.md` file layout and resource I/O.
 - `src/history.rs` reads Claude Code JSONL transcripts.

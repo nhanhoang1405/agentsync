@@ -5,8 +5,9 @@ use super::{
     url::{portable_url, sqlite_options},
 };
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
-    SyncContext, Visibility, parse_kind, parse_visibility, sha256, validate_relative_path,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
+    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, sha256,
+    validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
 use sqlx::{AnyConnection, Connection, Row, any::AnyRow};
@@ -378,9 +379,22 @@ impl PortableDatabase {
         agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
+        rows: Rows<'_>,
     ) -> Result<Vec<RemoteResource>> {
-        let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) ORDER BY kind,path")
-            .bind(agent.as_str()).bind(context.scope.as_str()).bind(context.database_project_key()).bind(kind.map(ResourceKind::as_str)).bind(kind.map(ResourceKind::as_str)).bind(author).bind(viewer).fetch_all(&mut self.connection))?;
+        let query = super::pull_query(rows);
+        let rows = self.runtime.block_on(
+            sqlx::query(&query)
+                .bind(agent.as_str())
+                .bind(context.scope.as_str())
+                .bind(context.database_project_key())
+                .bind(kind.map(ResourceKind::as_str))
+                .bind(kind.map(ResourceKind::as_str))
+                .bind(author)
+                .bind(viewer)
+                .bind(rows.path())
+                .bind(rows.path())
+                .fetch_all(&mut self.connection),
+        )?;
         rows.iter().map(remote).collect()
     }
     pub fn resources(
@@ -494,7 +508,8 @@ fn remote(row: &AnyRow) -> Result<RemoteResource> {
     Ok(RemoteResource {
         kind: parse_kind(row.try_get(0)?)?,
         path: text(row, 1)?,
-        content: row.try_get(2)?,
+        // Index pulls select NULL instead of the content.
+        content: row.try_get::<Option<_>, _>(2)?.unwrap_or_default(),
         sha256: row.try_get(3)?,
         visibility: parse_visibility(row.try_get(4)?)?,
         author_email: row.try_get(5)?,

@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -14,12 +14,17 @@ use fs2::FileExt;
 
 use crate::{
     config::{Config, config_path, open_lock},
-    service, tui,
+    schedule, service, tui,
 };
 
 const DETACHED_ENV: &str = "AGENTSYNC_BACKGROUND_CHILD";
 const OVERRIDE_ENV: &str = "AGENTSYNC_BACKGROUND_URL";
-const INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// How often the worker looks at the clock. Short enough to catch up soon
+/// after the device wakes from sleep.
+const CHECK: Duration = Duration::from_secs(30);
+/// How long to wait for a running sync when handing over to another worker.
+#[cfg(target_os = "linux")]
+const STOP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub fn enabled() -> bool {
     std::env::var("AGENTSYNC_BACKGROUND").as_deref() != Ok("off")
@@ -105,6 +110,29 @@ pub fn stop() -> Result<bool> {
     Ok(running)
 }
 
+/// Whether a worker is running for this config directory.
+pub fn running() -> Result<bool> {
+    Ok(!try_lock(&open_lock(
+        &config_path()?.with_file_name("background.lock"),
+    )?)?)
+}
+
+/// Stop the worker and wait for a sync in progress to finish.
+#[cfg(target_os = "linux")]
+pub fn stop_and_wait() -> Result<()> {
+    if !stop()? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while running()? {
+        if Instant::now() >= deadline {
+            bail!("the background worker is still syncing; try again later");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 pub fn run(database_url: Option<&str>) -> Result<()> {
     let detached = std::env::var(DETACHED_ENV).as_deref() == Ok("1");
     let override_url = detached.then(|| std::env::var(OVERRIDE_ENV).ok()).flatten();
@@ -131,7 +159,15 @@ pub fn run(database_url: Option<&str>) -> Result<()> {
         clear_stop(&stop)?;
     }
     drop(control);
-    run_loop(INTERVAL, &stop, || {
+    // A broken config counts as due so that the sync reports it in the log.
+    let due = || {
+        load().map_or(true, |config| {
+            schedule::load(&config.database_url)
+                .remaining(SystemTime::now())
+                .is_zero()
+        })
+    };
+    run_loop(CHECK, schedule::RETRY, &stop, due, || {
         match load().and_then(|config| service::sync_all(&config)) {
             Ok(result) => println!("{}", tui::summary(&result)),
             Err(error) => eprintln!("agentsync: background sync failed: {error:#}"),
@@ -154,19 +190,25 @@ fn clear_stop(stop: &Path) -> Result<()> {
     }
 }
 
-fn run_loop(interval: Duration, stop: &Path, mut sync: impl FnMut()) {
-    let mut next = Instant::now() + interval;
+/// Sync whenever `due` says so. `pause` separates two attempts even if their
+/// outcome could not be saved.
+fn run_loop(
+    check: Duration,
+    pause: Duration,
+    stop: &Path,
+    due: impl Fn() -> bool,
+    mut sync: impl FnMut(),
+) {
+    let mut next_check = Instant::now();
     while stop.parent().is_some_and(Path::is_dir) && !stop.exists() {
-        let remaining = next.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            next += interval;
-            sync();
-            // Skip missed runs when an operation takes longer than one interval.
-            if next <= Instant::now() {
-                next = Instant::now() + interval;
-            }
-        } else {
+        let remaining = next_check.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
             thread::sleep(remaining.min(Duration::from_secs(1)));
+        } else if due() {
+            sync();
+            next_check = Instant::now() + pause;
+        } else {
+            next_check = Instant::now() + check;
         }
     }
 }
@@ -186,17 +228,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_runs_repeatedly_until_stopped() {
+    fn worker_syncs_only_when_due_until_stopped() {
         let directory = tempfile::tempdir().unwrap();
         let stop = directory.path().join("stop");
-        let mut runs = 0;
-        run_loop(Duration::from_millis(5), &stop, || {
-            runs += 1;
-            if runs == 2 {
+        let checks = std::cell::Cell::new(0);
+        let mut runs = Vec::new();
+        let tick = Duration::from_millis(2);
+        let due = || {
+            checks.set(checks.get() + 1);
+            checks.get() % 3 == 0
+        };
+        run_loop(tick, tick, &stop, due, || {
+            runs.push(checks.get());
+            if runs.len() == 2 {
                 File::create(&stop).unwrap();
             }
         });
-        assert_eq!(runs, 2);
+        assert_eq!(runs, [3, 6]);
     }
 
     #[test]

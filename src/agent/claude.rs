@@ -203,11 +203,7 @@ impl ClaudeAdapter {
         match (context.scope, resource.kind) {
             (Scope::Global, ResourceKind::Skills)
                 if resource.path.starts_with("skills/")
-                    && !resource
-                        .path
-                        .split('/')
-                        .nth(1)
-                        .is_some_and(is_managed_skill_directory) =>
+                    && !is_managed_skill_path(&resource.path) =>
             {
                 Ok(self.home.join(&resource.path))
             }
@@ -296,9 +292,21 @@ pub(crate) fn project_directory_name(path: &Path) -> String {
 }
 
 /// Global skill folders that Claude Code manages itself: `.system` holds bundled
-/// skills and `synced` mirrors the account's claude.ai skills on every start.
+/// skills, `synced` mirrors the account's claude.ai skills on every start and
+/// `.trash` keeps the ones it removed.
 fn is_managed_skill_directory(name: impl AsRef<std::ffi::OsStr>) -> bool {
-    matches!(name.as_ref().to_str(), Some(".system" | "synced"))
+    matches!(
+        name.as_ref().to_str(),
+        Some(".system" | "synced" | ".trash")
+    )
+}
+
+/// Whether an archived global skill path lies in a folder that is not synced.
+/// Earlier versions uploaded some of them.
+pub(crate) fn is_managed_skill_path(path: &str) -> bool {
+    path.strip_prefix("skills/")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(is_managed_skill_directory)
 }
 
 pub(crate) fn is_session_id(name: &str) -> bool {
@@ -387,6 +395,7 @@ mod tests {
             "skills/mine/synced/notes.md",
             "skills/synced/bucket/pdf/SKILL.md",
             "skills/.system/bundled/SKILL.md",
+            "skills/.trash/removed/old/SKILL.md",
         ] {
             let file = adapter.home.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();

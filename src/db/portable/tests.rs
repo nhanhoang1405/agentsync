@@ -46,10 +46,30 @@ fn contract(url: &str) {
             Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
+            Rows::Full,
         )
         .unwrap();
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].content, resource.content);
+    let mut only = |rows| {
+        db.pull(
+            &author,
+            &author,
+            Archive::Skills,
+            &context,
+            Some(ResourceKind::Skills),
+            rows,
+        )
+        .unwrap()
+    };
+    let listed = only(Rows::Index);
+    assert!(listed[0].content.is_empty());
+    assert_eq!(listed[0].sha256, pulled[0].sha256);
+    assert_eq!(
+        only(Rows::File(&resource.path))[0].content,
+        resource.content
+    );
+    assert!(only(Rows::File("skills/test/missing")).is_empty());
     assert_eq!(pulled[0].modified_at, Some(modified));
     assert_eq!(pulled[0].sync_version, 1);
     db.push_with_visibility(
@@ -65,7 +85,8 @@ fn contract(url: &str) {
             &author,
             Archive::Skills,
             &context,
-            Some(ResourceKind::Skills)
+            Some(ResourceKind::Skills),
+            Rows::Full,
         )
         .unwrap()[0]
             .sync_version,
@@ -78,6 +99,7 @@ fn contract(url: &str) {
             Archive::Skills,
             &context,
             None,
+            Rows::Full,
         )
         .unwrap();
     assert_eq!(public.len(), 1);
@@ -89,6 +111,7 @@ fn contract(url: &str) {
             Archive::Skills,
             &context,
             Some(ResourceKind::Histories),
+            Rows::Full,
         )
         .unwrap();
     assert_eq!(histories[0].visibility, Visibility::Private);

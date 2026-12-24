@@ -8,8 +8,8 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
-    SyncContext, Visibility, parse_kind, parse_visibility, skill_name,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
+    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, skill_name,
 };
 
 use super::ListFilter;
@@ -364,20 +364,28 @@ impl PostgresDatabase {
         agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
+        rows: Rows<'_>,
     ) -> Result<Vec<RemoteResource>> {
+        let content = match rows {
+            Rows::Index => "''::bytea",
+            Rows::Full | Rows::File(_) => "content",
+        };
         let rows = self
             .client
             .query(
-                r#"
-                SELECT kind, path, content, content_sha256, visibility, author_email,
+                &format!(
+                    r#"
+                SELECT kind, path, {content}, content_sha256, visibility, author_email,
                        source_modified_at, sync_version
                 FROM agentsync_resources
                 WHERE agent = $1 AND scope = $2 AND project_key = $3
                   AND ($4::text IS NULL OR kind = $4)
                   AND author_email = $5
                   AND (visibility = 'public' OR author_email = $6)
+                  AND ($7::text IS NULL OR path = $7)
                 ORDER BY kind, path
-                "#,
+                "#
+                ),
                 &[
                     &agent.as_str(),
                     &context.scope.as_str(),
@@ -385,9 +393,10 @@ impl PostgresDatabase {
                     &kind.map(ResourceKind::as_str),
                     &author_email,
                     &viewer_email,
+                    &rows.path(),
                 ],
             )
-            .context("could not download resource metadata")?;
+            .context("could not download resources")?;
 
         rows.into_iter()
             .map(|row| {

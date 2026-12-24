@@ -1,7 +1,12 @@
 mod tree;
 mod view;
 
-use std::{collections::HashSet, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -192,6 +197,9 @@ pub struct App {
     output: Output,
     focus_output: bool,
     status: String,
+    /// When the archive last synced and the next sync is due.
+    schedule: String,
+    schedule_read: Option<Instant>,
     busy: bool,
     receiver: Option<mpsc::Receiver<Result<Update>>>,
     dialog: Option<Dialog>,
@@ -217,6 +225,8 @@ impl App {
             output: Output::default(),
             focus_output: false,
             status: "Loading local skills...".into(),
+            schedule: String::new(),
+            schedule_read: None,
             busy: false,
             receiver: None,
             dialog: None,
@@ -336,6 +346,25 @@ impl App {
                 }
             }
         }
+        changed
+    }
+    /// Reread the schedule now and then, because the background worker updates it.
+    fn poll_schedule(&mut self) -> bool {
+        if self
+            .schedule_read
+            .is_some_and(|read| read.elapsed() < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.schedule_read = Some(Instant::now());
+        let text = self.config.as_ref().map_or_else(String::new, |config| {
+            crate::schedule::load(&config.database_url).describe(
+                SystemTime::now(),
+                crate::background::running().unwrap_or(false),
+            )
+        });
+        let changed = text != self.schedule;
+        self.schedule = text;
         changed
     }
     fn start_sync(&mut self, task: impl FnOnce() -> Result<Update> + Send + 'static) {
@@ -554,7 +583,9 @@ impl App {
         self.preview();
     }
     fn poll(&mut self) -> bool {
-        let refreshed = self.poll_refresh();
+        // Unit tests must not read the developer's own sync status.
+        let rescheduled = !cfg!(test) && self.poll_schedule();
+        let refreshed = self.poll_refresh() || rescheduled;
         let result = self.receiver.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -564,6 +595,7 @@ impl App {
         });
         if let Some(result) = result {
             self.receiver = None;
+            self.schedule_read = None;
             let was_sync = self.cancellation.take().is_some();
             self.busy = false;
             match result {
@@ -1215,6 +1247,19 @@ mod tests {
         assert_eq!(app.geometry.output, Rect::default());
         app.key(KeyEvent::new(K::F(5), M::NONE));
         assert!(app.dialog.is_none(), "hidden controls cannot start a sync");
+    }
+    #[test]
+    fn the_schedule_yields_to_a_long_status() {
+        let mut app = App::empty(None);
+        app.schedule = "Synced 2h ago, next in 4h".into();
+        app.status = "Done".into();
+        let text = render_for_tree(&mut app, 72, 26);
+        let line = text.lines().nth(22).unwrap();
+        assert!(line.starts_with("Done"), "{text}");
+        assert!(line.ends_with("Synced 2h ago, next in 4h"), "{text}");
+        app.status = "x".repeat(60);
+        let text = render_for_tree(&mut app, 72, 26);
+        assert!(!text.contains("Synced 2h ago"), "{text}");
     }
     #[test]
     fn workbench_reader_and_dialog_use_the_terminal_background() {

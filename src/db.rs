@@ -5,7 +5,7 @@ mod postgres;
 mod url;
 
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Rows,
     Scope, StoredResource, SyncContext, Visibility, session_id, skill_name,
 };
 use anyhow::{Context, Result};
@@ -85,6 +85,17 @@ pub struct Removal {
     /// The skill name or Claude session id.
     pub name: String,
     pub removed_at: SystemTime,
+}
+
+/// The pull statement shared by the backends with `?` placeholders.
+fn pull_query(rows: Rows<'_>) -> String {
+    let content = match rows {
+        Rows::Index => "NULL",
+        Rows::Full | Rows::File(_) => "content",
+    };
+    format!(
+        "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR path=?) ORDER BY kind,path"
+    )
 }
 
 fn from_micros(micros: i64) -> Result<SystemTime> {
@@ -222,8 +233,38 @@ impl Database {
         agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
+        rows: Rows<'_>,
     ) -> Result<Vec<RemoteResource>> {
-        dispatch!(self, pull, viewer, author, agent, context, kind)
+        dispatch!(self, pull, viewer, author, agent, context, kind, rows)
+    }
+    /// Download the content of a file listed by an index pull.
+    pub fn fetch(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        context: &SyncContext,
+        listed: &RemoteResource,
+    ) -> Result<RemoteResource> {
+        self.pull(
+            author,
+            author,
+            agent,
+            context,
+            Some(listed.kind),
+            Rows::File(&listed.path),
+        )?
+        .pop()
+        .with_context(|| format!("{} disappeared from the archive", listed.path))
+    }
+    /// Delete files without recording a removal.
+    pub fn delete_files(
+        &mut self,
+        author: &str,
+        agent: Archive,
+        kind: ResourceKind,
+        rows: &[ResourceLocation],
+    ) -> Result<usize> {
+        dispatch!(self, delete_resources, author, agent, kind, rows)
     }
     /// Every skill file visible to `viewer`.
     pub fn skills(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {

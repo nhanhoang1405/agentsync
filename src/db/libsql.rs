@@ -1,8 +1,9 @@
 //! Remote libSQL/Turso storage using the official HTTP client and SQLite schema.
 use super::{ListFilter, url::libsql_connection};
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Scope, StoredResource,
-    SyncContext, Visibility, parse_kind, parse_visibility, sha256, validate_relative_path,
+    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
+    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, sha256,
+    validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
 use libsql::params::IntoParams;
@@ -342,10 +343,26 @@ impl LibsqlDatabase {
         agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
+        rows: Rows<'_>,
     ) -> Result<Vec<RemoteResource>> {
+        let query = super::pull_query(rows);
         self.with_stream(async {
-            let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) ORDER BY kind,path",
-                params![agent.as_str(),context.scope.as_str(),context.database_project_key(),kind.map(ResourceKind::as_str),kind.map(ResourceKind::as_str),author,viewer]).await?;
+            let data = self::rows(
+                &self.connection,
+                &query,
+                params![
+                    agent.as_str(),
+                    context.scope.as_str(),
+                    context.database_project_key(),
+                    kind.map(ResourceKind::as_str),
+                    kind.map(ResourceKind::as_str),
+                    author,
+                    viewer,
+                    rows.path(),
+                    rows.path()
+                ],
+            )
+            .await?;
             data.iter().map(remote).collect()
         })
     }
@@ -421,6 +438,8 @@ fn timestamp(time: SystemTime) -> Result<i64> {
 fn remote(row: &Row) -> Result<RemoteResource> {
     let content = match row.get_value(2)? {
         Value::Blob(content) => content,
+        // Index pulls select NULL instead of the content.
+        Value::Null => Vec::new(),
         _ => bail!("invalid libSQL resource content"),
     };
     let modified_at = match row.get_value(6)? {

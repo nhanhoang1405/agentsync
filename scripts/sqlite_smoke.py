@@ -85,7 +85,96 @@ def main():
         assert not (skill / "helper.txt").exists()
     cross_device()
     resume_and_expiry()
-    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker")
+    shared_files()
+    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker, prompt history merge, Git-tracked files, archived trash")
+
+
+class Devices:
+    """Two isolated devices that share one archive and a clone of the same repository."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.archive = self.root / "archive.db"
+        self.clones = {}
+        for device in ("one", "two"):
+            clone = self.root / device / "code/app"
+            clone.mkdir(parents=True)
+            self.git(clone, "init", "--quiet")
+            self.git(clone, "remote", "add", "origin", "https://example.com/team/app.git")
+            self.clones[device] = clone
+            self.home(device).mkdir()
+
+    @staticmethod
+    def git(clone, *args):
+        subprocess.run(["git", "-C", clone, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], check=True)
+
+    def home(self, device):
+        return self.root / device / "claude"
+
+    def run(self, device, *args, check=True):
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.home(device)), "CODEX_HOME": str(self.root / device / "codex"),
+               "XDG_CONFIG_HOME": str(self.root / device / "config"), "AGENTSYNC_DATABASE_URL": f"sqlite://{self.archive}"}
+        result = subprocess.run([BINARY, *args], env=env, cwd=self.clones[device], text=True, capture_output=True)
+        assert not check or result.returncode == 0, result.stderr
+        return result.stdout if check else result
+
+    def sync(self, device):
+        return self.run(device, "sync-all")
+
+    def sql(self, query, *values):
+        with sqlite3.connect(self.archive) as db:
+            return db.execute(query, values).fetchall()
+
+
+def write(path, text, age=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    stamp = time.time() - age
+    os.utime(path, (stamp, stamp))
+
+
+def shared_files():
+    with tempfile.TemporaryDirectory(prefix="agentsync-shared-") as directory:
+        devices = Devices(directory)
+        one, two = devices.home("one"), devices.home("two")
+        prompt = lambda stamp, text: json.dumps({"display": text, "timestamp": stamp, "project": "/x"}) + "\n"
+
+        # Prompts typed on both devices survive, whichever file is newer.
+        write(one / "history.jsonl", prompt(1, "shared") + prompt(3, "from one"), age=50)
+        write(two / "history.jsonl", prompt(1, "shared") + prompt(2, "from two"), age=10)
+        for device in ("one", "two", "one"):
+            devices.sync(device)
+        merged = prompt(1, "shared") + prompt(2, "from two") + prompt(3, "from one")
+        assert (one / "history.jsonl").read_text() == merged
+        assert (two / "history.jsonl").read_text() == merged
+        assert "Uploaded: 0 | Downloaded: 0" in devices.sync("two")
+
+        # Git moves tracked files; sync moves only the others.
+        for device, text in (("one", "main"), ("two", "other branch")):
+            clone = devices.clones[device]
+            write(clone / "AGENTS.md", f"tracked on {text}\n")
+            devices.git(clone, "add", "AGENTS.md")
+            devices.git(clone, "commit", "--quiet", "-m", "rules")
+        write(devices.clones["one"] / "docs/AGENTS.md", "local notes\n")
+        devices.sync("one")
+        devices.sync("two")
+        assert (devices.clones["two"] / "AGENTS.md").read_text() == "tracked on other branch\n"
+        assert (devices.clones["two"] / "docs/AGENTS.md").read_text() == "local notes\n"
+        assert devices.sql("SELECT path FROM agentsync_resources WHERE kind='instructions'") == [("docs/AGENTS.md",)]
+
+        # Trash uploaded by an earlier version is dropped instead of failing the sync.
+        write(one / "skills/.trash/removed/old/SKILL.md", "old")
+        write(one / "skills/kept/SKILL.md", "kept")
+        devices.sync("one")
+        columns = "agent,kind,scope,project_key,content,content_sha256,visibility,author_email,source_modified_at,created_at,updated_at"
+        devices.sql(f"INSERT INTO agentsync_resources(resource_key,path,{columns}) SELECT 'trash','skills/.trash/removed/old/SKILL.md',{columns} FROM agentsync_resources WHERE path='skills/kept/SKILL.md'")
+        devices.sync("two")
+        assert devices.sql("SELECT path FROM agentsync_resources WHERE kind='skills'") == [("skills/kept/SKILL.md",)]
+        assert not (two / "skills/.trash").exists() and (two / "skills/kept/SKILL.md").is_file()
+
+        # The outcome of the last sync is kept for the worker and the status bar.
+        status = json.loads((devices.root / "two/config/agentsync/sync-status.json").read_text())
+        assert abs(status["synced_at"] - time.time()) < 60 and status["error"] is None, status
 
 
 def resume_and_expiry():

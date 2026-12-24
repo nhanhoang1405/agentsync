@@ -19,9 +19,15 @@ All notable changes to AgentSync are documented in this file.
 - Delete in the remote trees removes your own skill or project sessions from the archive. Removals are recorded so other devices do not upload unchanged local copies again.
 - Sessions with no activity on any device for 30 days are removed from the archive and from local disk on every sync.
 
+- `enable-autostart` and `disable-autostart` start the background worker at login through systemd on Linux and Task Scheduler on Windows.
+- The status bar shows the last sync, the next one and whether background sync is running.
+
 ### Changed
 
-- Claude Code's managed `synced` and `.system` skill folders are no longer synced.
+- Background sync runs every 6 hours instead of every 30 minutes. The time is saved, so an overdue sync runs right after a start or wake, and a failed one is retried after 15 minutes.
+- Sync leaves `AGENTS.md` and project skill files that Git tracks to Git.
+- Sync downloads only files that changed instead of the whole archive.
+- Claude Code's managed `synced`, `.system` and `.trash` skill folders are no longer synced. Trash uploaded by earlier versions is removed from the archive.
 
 - Replaced the Tauri/web GUI with a Rust terminal interface and URL-only connection setup.
 - Preserved Postgres skill-version archives when synchronizing partial skill changes.
@@ -29,6 +35,7 @@ All notable changes to AgentSync are documented in this file.
 
 ### Fixed
 
+- Prompts typed on two devices are merged in `history.jsonl`. Previously the newest file replaced the other one.
 - Synced sessions now appear in `claude --resume` when a leftover folder from another device exists, or when Claude Code has never run in the local clone. Sessions already restored to the wrong folder are moved on the next sync.
 - Sessions from other devices are no longer restored into a parent directory's project.
 - SQLite archives at absolute paths, including saved connections, now open on Windows.

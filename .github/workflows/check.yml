@@ -26,6 +26,7 @@ jobs:
         run: |
           python3 scripts/tui_smoke.py
           python3 scripts/sqlite_smoke.py
+          python3 scripts/worker_smoke.py
 
   minimum-rust:
     runs-on: ubuntu-latest

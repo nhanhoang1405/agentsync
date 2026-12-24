@@ -213,6 +213,26 @@ pub struct RemoteResource {
     pub modified_at: Option<SystemTime>,
 }
 
+/// Which rows and columns a pull returns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rows<'a> {
+    /// Every file with its content.
+    Full,
+    /// Every file with empty content, to compare hashes without a download.
+    Index,
+    /// One file with its content.
+    File(&'a str),
+}
+
+impl<'a> Rows<'a> {
+    pub(crate) fn path(self) -> Option<&'a str> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Full | Self::Index => None,
+        }
+    }
+}
+
 /// A remote resource together with the scope that identifies its database row.
 #[derive(Clone, Debug)]
 pub struct StoredResource {

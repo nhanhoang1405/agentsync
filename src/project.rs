@@ -1,6 +1,7 @@
 //! Project-root and stable project-key detection.
 
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -99,6 +100,26 @@ fn normalize_git_remote(remote: &str) -> String {
         return format!("{}/{}", host.to_lowercase(), path.trim_start_matches('/'));
     }
     remote.to_owned()
+}
+
+/// Paths below `root` that match `pathspecs` and are tracked by Git, relative
+/// to `root`. Empty outside a repository.
+pub(crate) fn tracked_files(root: &Path, pathspecs: &[&str]) -> BTreeSet<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--"])
+        .args(pathspecs)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn git_remote(root: &Path) -> Option<String> {
