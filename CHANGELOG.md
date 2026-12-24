@@ -15,23 +15,24 @@ All notable changes to AgentSync are documented in this file.
 - TLS CA certificate prompt when a PostgreSQL or MySQL/MariaDB server certificate is untrusted or the saved CA file is missing.
 - Claude Code session sync includes subagent transcripts and tool results, and restores sessions into the local checkout's Claude project folder on other devices.
 - Claude session titles (custom and generated).
-- Instructions tab (Alt+2) and sync for the global `CLAUDE.md` and each project's root and nested `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` files, with push, pull and archive removal. History moves to Alt+3.
+- Instructions tab (Alt+2) and sync for the global `CLAUDE.md` and each project's root and nested `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` files, with push, pull and archive removal.
 - Delete in the remote trees removes your own skill or project sessions from the archive. Removals are recorded so other devices do not upload unchanged local copies again.
 - Sessions with no activity on any device for 30 days are removed from the archive and from local disk on every sync.
-
 - `enable-autostart` and `disable-autostart` start the background worker at login through systemd on Linux and Task Scheduler on Windows.
 - The status bar shows the last sync, the next one and whether background sync is running.
-
+- Memory tab (Alt+3) and sync for the notes sessions keep about a project. Deleted notes are deleted on the other devices too, and `MEMORY.md` is merged. History moves to Alt+4.
+- Old copies: a sync keeps the instruction and memory files it replaces, up to 10 per file, and transcripts whose ending would be lost. F4 lists and restores them.
+- F9 excludes a History project from sync on every device.
 - `remove-codex-data` permanently deletes Codex files left in an archive, after showing them and asking.
 
 ### Changed
 
+- Instruction files follow the side that changed since the last sync instead of the newest date. SQLite, MySQL and libSQL archives move to schema version 2, which older versions refuse.
 - Skills and `AGENTS.md` files move from the archive label `codex` to the common one. Update every device together: an older version uploads renamed files again.
 - Background sync runs every 6 hours instead of every 30 minutes. The time is saved, so an overdue sync runs right after a start or wake, and a failed one is retried after 15 minutes.
 - Sync leaves `AGENTS.md` and project skill files that Git tracks to Git.
 - Sync downloads only files that changed instead of the whole archive.
 - Claude Code's managed `synced`, `.system` and `.trash` skill folders are no longer synced. Trash uploaded by earlier versions is removed from the archive.
-
 - Replaced the Tauri/web GUI with a Rust terminal interface and URL-only connection setup.
 - Preserved Postgres skill-version archives when synchronizing partial skill changes.
 - Limited legacy skill snapshot seeding to newly inserted versions so repeated schema initialization preserves history.
@@ -41,6 +42,7 @@ All notable changes to AgentSync are documented in this file.
 - Prompts typed on two devices are merged in `history.jsonl`. Previously the newest file replaced the other one.
 - Synced sessions now appear in `claude --resume` when a leftover folder from another device exists, or when Claude Code has never run in the local clone. Sessions already restored to the wrong folder are moved on the next sync.
 - Sessions from other devices are no longer restored into a parent directory's project.
+- On Windows, sessions are restored into the folder Claude Code reads, and projects are matched by their Git remote.
 - SQLite archives at absolute paths, including saved connections, now open on Windows.
 
 ### Removed

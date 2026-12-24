@@ -155,6 +155,7 @@ mod tests {
             visibility: Visibility::Private,
             author_email: "author@example.com".into(),
             sync_version: 1,
+            size: 0,
             modified_at: None,
         }
     }

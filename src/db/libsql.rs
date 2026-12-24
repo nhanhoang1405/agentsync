@@ -82,11 +82,11 @@ impl LibsqlDatabase {
             let versions =
                 rows(&self.connection, "SELECT version FROM agentsync_schema", ()).await?;
             for row in &versions {
-                if integer(row, 0)? != 1 {
+                if !(1..=super::SCHEMA_VERSION).contains(&integer(row, 0)?) {
                     bail!("unsupported AgentSync SQL schema version; database was not migrated");
                 }
             }
-            for statement in include_str!("../../migrations/sqlite/0001_initial.sql")
+            for statement in super::SQLITE_SCHEMA
                 .split(';')
                 .filter(|sql| !sql.trim().is_empty())
             {
@@ -98,8 +98,8 @@ impl LibsqlDatabase {
             if versions.is_empty() {
                 self.connection
                     .execute(
-                        "INSERT OR IGNORE INTO agentsync_schema(version) VALUES (1)",
-                        (),
+                        "INSERT INTO agentsync_schema(version) VALUES (?)",
+                        [super::SCHEMA_VERSION],
                     )
                     .await?;
             }
@@ -344,7 +344,7 @@ impl LibsqlDatabase {
         self.with_stream(async {
             let transaction = &self.connection;
                 for (resource,requested) in resources {
-                    let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *requested };
+                    let visibility = resource.kind.visibility(*requested);
                     let key = super::resource_key(author, resource.kind.as_str(), context.scope.as_str(), context.database_project_key(), &resource.path)?;
                     let now = timestamp(SystemTime::now())?;
                     request(transaction.execute("INSERT INTO agentsync_resources(resource_key,agent,kind,scope,project_key,path,content,content_sha256,visibility,author_email,source_modified_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(resource_key) DO UPDATE SET content=excluded.content,content_sha256=excluded.content_sha256,visibility=excluded.visibility,source_modified_at=excluded.source_modified_at,sync_version=agentsync_resources.sync_version+1,updated_at=excluded.updated_at",
@@ -380,7 +380,14 @@ impl LibsqlDatabase {
                 ],
             )
             .await?;
-            data.iter().map(remote).collect()
+            data.iter()
+                .map(|row| {
+                    Ok(RemoteResource {
+                        size: u64::try_from(integer(row, 8)?)?,
+                        ..remote(row)?
+                    })
+                })
+                .collect()
         })
     }
     pub fn resources(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
@@ -489,6 +496,7 @@ fn remote(row: &Row) -> Result<RemoteResource> {
         author_email: text(row, 5)?,
         modified_at,
         sync_version: integer(row, 7)?,
+        size: 0,
     })
 }
 

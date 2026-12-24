@@ -20,6 +20,14 @@ impl Value {
         }
     }
 
+    pub fn bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Blob(bytes) => Ok(bytes),
+            Self::Text(text) => Ok(text.into_bytes()),
+            Self::Int(_) | Self::Null => bail!("expected stored content"),
+        }
+    }
+
     pub fn int(self) -> Result<i64> {
         match self {
             Self::Int(number) => Ok(number),

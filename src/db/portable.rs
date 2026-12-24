@@ -88,13 +88,16 @@ impl PortableDatabase {
             let versions = sqlx::query_scalar::<_, i64>("SELECT version FROM agentsync_schema")
                 .fetch_all(&mut self.connection)
                 .await?;
-            if versions.iter().any(|version| *version != 1) {
+            if versions
+                .iter()
+                .any(|version| !(1..=super::SCHEMA_VERSION).contains(version))
+            {
                 bail!("unsupported AgentSync SQL schema version; database was not migrated");
             }
             let migration = if self.mysql {
                 include_str!("../../migrations/mysql/0001_initial.sql")
             } else {
-                include_str!("../../migrations/sqlite/0001_initial.sql")
+                super::SQLITE_SCHEMA
             };
             // Both schemas are idempotent. MySQL DDL commits implicitly.
             for statement in migration.split(';').filter(|sql| !sql.trim().is_empty()) {
@@ -104,15 +107,34 @@ impl PortableDatabase {
                     .context("could not initialize AgentSync SQL schema")?;
             }
             if versions.is_empty() {
-                let insert = if self.mysql {
-                    "INSERT IGNORE INTO agentsync_schema(version) VALUES (1)"
-                } else {
-                    "INSERT OR IGNORE INTO agentsync_schema(version) VALUES (1)"
-                };
-                sqlx::query(insert).execute(&mut self.connection).await?;
+                sqlx::query("INSERT INTO agentsync_schema(version) VALUES (?)")
+                    .bind(super::SCHEMA_VERSION)
+                    .execute(&mut self.connection)
+                    .await?;
             }
             Ok(())
         })
+    }
+    /// Widen the constraints of a version 1 table in place. MySQL commits each
+    /// statement, so a second attempt must find whatever the first one left.
+    pub fn widen_mysql_checks(&mut self) -> Result<()> {
+        let names = self.query("SELECT t.CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS t JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA=t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME=t.CONSTRAINT_NAME WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME='agentsync_resources' AND t.CONSTRAINT_TYPE='CHECK' AND (c.CHECK_CLAUSE LIKE '%instructions%' OR c.CHECK_CLAUSE LIKE '%memory%') GROUP BY t.CONSTRAINT_NAME", &[])?;
+        for mut row in names {
+            let name = row.remove(0).text()?.replace('`', "``");
+            // MySQL before 8.0.19 knows only DROP CHECK; MariaDB only DROP CONSTRAINT.
+            self.command(&format!(
+                "ALTER TABLE agentsync_resources DROP CONSTRAINT `{name}`"
+            ))
+            .or_else(|_| {
+                self.command(&format!(
+                    "ALTER TABLE agentsync_resources DROP CHECK `{name}`"
+                ))
+            })?;
+        }
+        self.command("ALTER TABLE agentsync_resources ADD CONSTRAINT agentsync_resources_kind_check CHECK (kind IN ('tools','skills','histories','instructions','memory','config')), ADD CONSTRAINT agentsync_resources_private_kinds_check CHECK (kind NOT IN ('histories','memory','config') OR visibility = 'private')")
+    }
+    pub fn is_mysql(&self) -> bool {
+        self.mysql
     }
     pub fn author_identity(&mut self) -> Result<String> {
         let users = self.runtime.block_on(
@@ -371,7 +393,7 @@ impl PortableDatabase {
             let query = format!("{insert}{update}");
             for (resource,visibility) in resources {
                 crate::operation::check()?; validate_relative_path(&resource.path)?;
-                let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *visibility };
+                let visibility = resource.kind.visibility(*visibility);
                 let key = super::resource_key(author, resource.kind.as_str(), context.scope.as_str(), context.database_project_key(), &resource.path)?;
                 let now = timestamp(SystemTime::now())?;
                 sqlx::query(&query).bind(key).bind(AGENT).bind(resource.kind.as_str())
@@ -406,7 +428,14 @@ impl PortableDatabase {
                 .bind(rows.path())
                 .fetch_all(&mut self.connection),
         )?;
-        rows.iter().map(remote).collect()
+        rows.iter()
+            .map(|row| {
+                Ok(RemoteResource {
+                    size: u64::try_from(row.try_get::<i64, _>(8)?)?,
+                    ..remote(row)?
+                })
+            })
+            .collect()
     }
     pub fn resources(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
         let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path")
@@ -545,6 +574,7 @@ fn remote(row: &AnyRow) -> Result<RemoteResource> {
             .map(system_time)
             .transpose()?,
         sync_version: row.try_get(7)?,
+        size: 0,
     })
 }
 

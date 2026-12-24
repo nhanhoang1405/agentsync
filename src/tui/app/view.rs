@@ -20,16 +20,16 @@ impl App {
             Constraint::Length(3),
         ])
         .split(frame.area());
-        let labels = [" Alt+1 Skills", " Alt+2 Instructions", " Alt+3 History"];
+        let labels = tab_labels(rows[0].width);
         let mut widths = labels
             .iter()
-            .map(|label| Constraint::Length(label.len() as u16 + 3))
+            .map(|label| Constraint::Length(label.len() as u16))
             .collect::<Vec<_>>();
         widths.push(Constraint::Min(0));
         let tabs = Layout::horizontal(widths).split(rows[0]);
         for (i, label) in labels.iter().enumerate() {
             frame.render_widget(
-                Paragraph::new(*label).style(if self.tab / 2 == i {
+                Paragraph::new(label.as_str()).style(if self.tab / 2 == i {
                     ui::selected()
                 } else {
                     Style::default()
@@ -64,15 +64,15 @@ impl App {
                 &browser.filter,
                 &mut browser.selection,
             );
-            let mut title = [
-                "Local skills",
-                "Remote skills",
-                "Local instructions",
-                "Remote instructions",
-                "Local projects",
-                "Remote projects",
-            ][pane]
-                .to_string();
+            let mut title = format!(
+                "{} {}",
+                if pane % 2 == 0 { "Local" } else { "Remote" },
+                if pane >= HISTORY {
+                    "projects".into()
+                } else {
+                    TABS[pane / 2].to_lowercase()
+                }
+            );
             if !filter.is_empty() {
                 title = format!("Filter: {filter}");
             }
@@ -223,8 +223,9 @@ impl App {
                         skill.scope,
                         skill.files.len()
                     ),
-                    Action::RemoveInstructions(set) => format!(
-                        "Remove the instruction files of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                    Action::RemoveDocuments(set) => format!(
+                        "Remove the {} of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        set.kind,
                         set.name,
                         set.scope,
                         set.files.len()
@@ -239,15 +240,52 @@ impl App {
                 ("", false, "Remove")
             }
             Some(Dialog::Overwrite(request)) => {
-                let target = request.skill_name.as_deref().map_or_else(
-                    || "these instruction files".to_owned(),
-                    |name| format!("skill {name}"),
+                let question = request.skill_name.as_deref().map_or_else(
+                    || format!("Replace the differing local {}?", request.resource),
+                    |name| format!("Replace differing local files for skill {name}?"),
                 );
-                frame.render_widget(Paragraph::new(format!("Replace differing local files for {target}?\nEnter pulls them. Esc keeps the local files.")).wrap(Wrap { trim: false }), rows[0]);
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "{question}\nEnter pulls them. Esc keeps the local files."
+                    ))
+                    .wrap(Wrap { trim: false }),
+                    rows[0],
+                );
                 ("", false, "Overwrite")
             }
+            Some(Dialog::Versions(name, versions, selection)) => {
+                let parts = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(6),
+                    Constraint::Min(1),
+                ])
+                .split(rows[0].union(rows[1]));
+                frame.render_widget(Paragraph::new(format!("Old copies of {name}")), parts[0]);
+                let labels = versions.iter().map(|version| {
+                    let age = version.saved_at.elapsed().unwrap_or_default();
+                    ListItem::new(format!(
+                        "{:>4} ago  {:>8}  {}",
+                        crate::schedule::span(age),
+                        file_size(version.size),
+                        version.file.path.rsplit('/').next().unwrap_or_default()
+                    ))
+                });
+                frame.render_stateful_widget(
+                    List::new(labels).highlight_style(ui::selected()),
+                    parts[1],
+                    &mut selection.clone(),
+                );
+                if let Some(version) = selection.selected().and_then(|index| versions.get(index)) {
+                    frame.render_widget(
+                        Paragraph::new(version.preview.as_str())
+                            .block(ui::panel("Start of this copy", false)),
+                        parts[2],
+                    );
+                }
+                ("", false, "Restore")
+            }
             _ => (
-                "Alt+1 Skills | Alt+2 Instructions | Alt+3 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
+                "Alt+1 to Alt+4: Skills, Instructions, Memory, History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nF4: old copies of the selected files or project\nHistory F8: change visibility | F9: never sync this project\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
                 false,
                 "Close",
             ),
@@ -282,5 +320,28 @@ impl App {
         self.geometry.cancel = buttons[1];
         ui::button(frame, apply, buttons[0], self.dialog_focus == 1);
         ui::button(frame, "Esc Cancel", buttons[1], self.dialog_focus == 2);
+    }
+}
+
+/// Tab labels with their shortcut, shortened until they fit.
+fn tab_labels(width: u16) -> Vec<String> {
+    let labels = |shortcut: &str, gap: usize| -> Vec<String> {
+        TABS.iter()
+            .enumerate()
+            .map(|(index, name)| format!(" {shortcut}{} {name}{}", index + 1, " ".repeat(gap)))
+            .collect()
+    };
+    [("Alt+", 3), ("Alt+", 1), ("", 1)]
+        .into_iter()
+        .map(|(shortcut, gap)| labels(shortcut, gap))
+        .find(|labels| labels.iter().map(String::len).sum::<usize>() <= usize::from(width))
+        .unwrap_or_else(|| labels("", 0))
+}
+
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
     }
 }

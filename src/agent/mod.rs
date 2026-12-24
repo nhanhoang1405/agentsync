@@ -4,7 +4,7 @@ mod claude;
 mod files;
 mod instructions;
 
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf};
 
 use crate::model::LocalResource;
 
@@ -33,7 +33,7 @@ fn project_roots(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> 
         directories::BaseDirs::new().map(|directories| directories.home_dir().to_path_buf());
     let mut roots = BTreeSet::new();
     for candidate in candidates {
-        let Ok(candidate) = fs::canonicalize(candidate) else {
+        let Ok(candidate) = crate::project::canonicalize(&candidate) else {
             continue;
         };
         if !candidate.is_dir() {

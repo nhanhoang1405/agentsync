@@ -64,6 +64,7 @@ impl PostgresDatabase {
             include_str!("../../migrations/0005_history_projects.sql"),
             include_str!("../../migrations/0006_removed_resources.sql"),
             include_str!("../../migrations/0007_one_namespace.sql"),
+            include_str!("../../migrations/0008_documents.sql"),
         ] {
             self.client
                 .batch_execute(migration)
@@ -292,7 +293,7 @@ impl PostgresDatabase {
         }
         for (resource, requested_visibility) in resources {
             crate::operation::check()?;
-            let visibility = visibility_for(resource.kind, *requested_visibility);
+            let visibility = resource.kind.visibility(*requested_visibility);
             transaction
                 .execute(
                     r#"
@@ -377,7 +378,7 @@ impl PostgresDatabase {
                 &format!(
                     r#"
                 SELECT kind, path, {content}, content_sha256, visibility, author_email,
-                       source_modified_at, sync_version
+                       source_modified_at, sync_version, octet_length(content)::bigint
                 FROM agentsync_resources
                 WHERE agent = $1 AND scope = $2 AND project_key = $3
                   AND ($4::text IS NULL OR kind = $4)
@@ -410,6 +411,7 @@ impl PostgresDatabase {
                     author_email: row.get(5),
                     modified_at: row.get(6),
                     sync_version: row.get(7),
+                    size: u64::try_from(row.get::<_, i64>(8))?,
                 })
             })
             .collect()
@@ -456,6 +458,7 @@ impl PostgresDatabase {
                         author_email: row.get(6),
                         modified_at: row.get(7),
                         sync_version: row.get(8),
+                        size: 0,
                     },
                 })
             })
@@ -574,14 +577,6 @@ fn parse_scope(value: &str) -> Result<Scope> {
     }
 }
 
-fn visibility_for(kind: ResourceKind, requested: Visibility) -> Visibility {
-    if kind == ResourceKind::Histories {
-        Visibility::Private
-    } else {
-        requested
-    }
-}
-
 fn load_pem_certificates(path: &Path, roots: &mut RootCertStore) -> Result<()> {
     let file = File::open(path)
         .with_context(|| format!("could not open TLS CA certificate {}", path.display()))?;
@@ -609,18 +604,6 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-
-    #[test]
-    fn history_visibility_is_always_private() {
-        assert_eq!(
-            visibility_for(ResourceKind::Histories, Visibility::Public),
-            Visibility::Private
-        );
-        assert_eq!(
-            visibility_for(ResourceKind::Skills, Visibility::Public),
-            Visibility::Public
-        );
-    }
 
     #[test]
     fn rejects_a_ca_file_without_pem_certificates() {

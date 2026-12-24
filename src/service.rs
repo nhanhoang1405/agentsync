@@ -1,10 +1,8 @@
 //! Application services shared by the terminal UI and CLI.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -13,23 +11,22 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{
-        ClaudeAdapter, INSTRUCTION_PATHSPECS, InstructionsAdapter, WriteOutcome,
-        is_managed_skill_path,
-    },
+    agent::{WriteOutcome, is_managed_skill_path},
     config::{Config, config_path, open_lock},
-    db::{CodexData, Database, ListFilter},
+    db::{CodexData, Database, FileId, FileVersion},
+    documents::{self, Run},
+    exclusion::Excluded,
     history::{
-        ChatSession, SessionSummary, clear_session_cache, discover_sessions, read_session,
-        validated_session_path,
+        ChatSession, SessionSummary, clear_session_cache, read_session, validated_session_path,
     },
+    manifest::Manifest,
     merge,
     model::{
-        LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Rows,
-        Scope, SyncContext, Visibility, session_id, sha256, skill_name, skill_path_parts,
-        system_times_match,
+        LocalResource, RemoteResource, ResourceKind, ResourceSelection, Rows, Scope, SyncContext,
+        Visibility, session_id, sha256, skill_name, skill_path_parts, system_times_match,
     },
     project, schedule, sessions,
+    workspace::{Checkout, Workspace, history_key, indexed_sessions, save_project_sessions},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,10 +58,12 @@ pub struct SkillFileView {
     pub content: String,
 }
 
-/// The instruction files of one scope: the global file or one project's files.
+/// The instruction, memory or configuration files of one scope: this device's
+/// global files or one project's files.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InstructionSetView {
+pub struct DocumentSetView {
+    pub kind: ResourceKind,
     pub id: String,
     pub name: String,
     pub scope: Scope,
@@ -129,119 +128,20 @@ pub struct SyncResult {
     pub metadata_updated: usize,
     pub conflicts: usize,
     pub unchanged: usize,
+    /// Files changed on both sides whose losing copy was kept.
+    pub kept: usize,
+    /// Files deleted on one side because the other side deleted them.
+    pub deleted: usize,
     /// Sessions moved into the folder `claude --resume` reads for their checkout.
     pub relocated: usize,
     /// Sessions removed after 30 days without activity.
     pub expired: usize,
-    pub resources: Vec<ResourceSummary>,
 }
 
 pub const ARCHIVED_SESSIONS: &str = "";
 
 /// The prompt history every session on a device appends to.
 const PROMPT_HISTORY: &str = "claude/history.jsonl";
-
-struct Workspace {
-    claude: ClaudeAdapter,
-    instructions: InstructionsAdapter,
-    /// Files Git tracks in each project, read once per operation.
-    tracked: RefCell<HashMap<PathBuf, BTreeSet<String>>>,
-}
-
-impl Workspace {
-    fn new() -> Result<Self> {
-        let claude = ClaudeAdapter::new()?;
-        Ok(Self {
-            instructions: InstructionsAdapter::new(claude.home().to_owned()),
-            claude,
-            tracked: RefCell::default(),
-        })
-    }
-
-    /// Git already carries tracked project files between devices. Syncing them
-    /// as well would replace one branch's version with another's.
-    fn tracked_by_git(&self, context: &SyncContext, kind: ResourceKind, path: &str) -> bool {
-        if context.scope == Scope::Global || kind == ResourceKind::Histories {
-            return false;
-        }
-        self.tracked
-            .borrow_mut()
-            .entry(context.project_root.clone())
-            .or_insert_with_key(|root| {
-                let mut pathspecs = INSTRUCTION_PATHSPECS.to_vec();
-                pathspecs.push(".claude/skills");
-                project::tracked_files(root, &pathspecs)
-            })
-            .contains(path)
-    }
-
-    fn roots(&self) -> Result<BTreeSet<PathBuf>> {
-        Ok(BTreeSet::from_iter(self.claude.known_project_roots()?))
-    }
-
-    fn sessions_root(&self) -> PathBuf {
-        self.claude.home().join("projects")
-    }
-
-    fn sessions(&self) -> Result<Vec<SessionSummary>> {
-        discover_sessions(&self.sessions_root())
-    }
-
-    fn project_sessions<'a>(
-        &self,
-        context: &SyncContext,
-        sessions: &'a [SessionSummary],
-    ) -> Result<Vec<&'a SessionSummary>> {
-        let indexed = read_project_sessions(context)?;
-        let root = self.sessions_root();
-        Ok(sessions
-            .iter()
-            .filter(|session| {
-                if path_belongs_to(&session.project_path, &context.project_root) {
-                    return true;
-                }
-                Path::new(&session.path)
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(|relative| {
-                        crate::agent::archive_path(&Path::new("claude/projects").join(relative))
-                            .ok()
-                    })
-                    .is_some_and(|path| indexed.contains(&history_key(&path)))
-            })
-            .collect())
-    }
-
-    fn discover(
-        &self,
-        context: &SyncContext,
-        selection: ResourceSelection,
-    ) -> Result<Vec<LocalResource>> {
-        let mut discovery = self.claude.discover(context, selection)?;
-        if selection.includes(ResourceKind::Instructions) {
-            self.instructions.discover(context, &mut discovery)?;
-        }
-        discovery
-            .resources
-            .retain(|resource| !self.tracked_by_git(context, resource.kind, &resource.path));
-        Ok(discovery.resources)
-    }
-
-    fn write(
-        &self,
-        context: &SyncContext,
-        resource: &RemoteResource,
-        result: &mut SyncResult,
-    ) -> Result<()> {
-        result.record(match resource.kind {
-            ResourceKind::Instructions => self.instructions.write(context, resource)?,
-            ResourceKind::Skills | ResourceKind::Histories => {
-                self.claude.write(context, resource)?
-            }
-        });
-        Ok(())
-    }
-}
 
 /// Session housekeeping decided inside a sync transaction and applied to local
 /// files once it commits, so a cancelled sync leaves them alone.
@@ -253,11 +153,30 @@ struct SessionPlan {
 }
 
 impl SessionPlan {
-    /// Expire idle sessions in the archive and choose where the others belong.
-    fn prepare(workspace: &Workspace, config: &Config, database: &mut Database) -> Result<Self> {
+    /// Load what a sync needs to know, expire idle sessions in the archive and
+    /// choose where the others belong.
+    fn prepare<'a>(
+        workspace: &'a Workspace,
+        config: &'a Config,
+        checkouts: &[Checkout],
+        database: &mut Database,
+    ) -> Result<(Self, Run<'a>)> {
         let now = SystemTime::now();
-        let files = database.session_files(&config.email)?;
-        let local = sessions::local_sessions(&workspace.sessions_root())?;
+        let mut manifest = Manifest::load(&config.database_url)?;
+        for checkout in checkouts {
+            manifest.remember_checkout(&checkout.context.project_root, &checkout.main.project_key);
+        }
+        let mut files = database.session_files(&config.email)?;
+        let mut local = sessions::local_sessions(&workspace.sessions_root())?;
+        let excluded = Excluded::new(
+            database.excluded_projects(&config.email)?,
+            manifest.checkouts(),
+            &files,
+            &local,
+            indexed_sessions,
+        )?;
+        files.retain(|file| !excluded.session(&file.path));
+        local.retain(|session| !excluded.session_id(&session.id));
         let expired = sessions::expired(&files, &local, now);
         if !expired.is_empty() {
             database.remove_sessions(&config.email, &expired, now)?;
@@ -271,12 +190,20 @@ impl SessionPlan {
         let checkouts = sessions::checkouts(&workspace.roots()?)?;
         let placements = sessions::placements(&files, &names, &checkouts);
         workspace.claude.place_sessions(placements.clone());
-        Ok(Self {
+        let plan = Self {
             checkouts,
             placements,
             expired,
             now,
-        })
+        };
+        let run = Run {
+            workspace,
+            author: &config.email,
+            manifest,
+            excluded,
+            removals: database.removals(&config.email)?,
+        };
+        Ok((plan, run))
     }
 
     fn apply(&self, workspace: &Workspace, result: &mut SyncResult) -> Result<()> {
@@ -295,7 +222,7 @@ impl SessionPlan {
 }
 
 impl SyncResult {
-    fn record(&mut self, outcome: WriteOutcome) {
+    pub(crate) fn record(&mut self, outcome: WriteOutcome) {
         match outcome {
             WriteOutcome::Created | WriteOutcome::Updated => self.written += 1,
             WriteOutcome::MetadataUpdated => self.metadata_updated += 1,
@@ -311,7 +238,8 @@ impl SyncResult {
         self.unchanged += result.unchanged;
         self.relocated += result.relocated;
         self.expired += result.expired;
-        self.resources.extend(result.resources);
+        self.kept += result.kept;
+        self.deleted += result.deleted;
     }
 }
 
@@ -360,6 +288,8 @@ pub struct HistoryProject {
     pub visibility: Visibility,
     /// Set only for projects shared by another author.
     pub shared_by: Option<String>,
+    /// Nothing of this project syncs, on any device.
+    pub excluded: bool,
 }
 
 pub fn local_projects() -> Result<Vec<HistoryProject>> {
@@ -387,6 +317,7 @@ pub fn local_projects() -> Result<Vec<HistoryProject>> {
             sessions: paths.len(),
             visibility: Visibility::Private,
             shared_by: None,
+            excluded: false,
         })
         .collect();
     projects.sort_by(|a, b| a.name.cmp(&b.name));
@@ -395,18 +326,48 @@ pub fn local_projects() -> Result<Vec<HistoryProject>> {
 
 pub fn remote_projects(config: &Config) -> Result<Vec<HistoryProject>> {
     let (config, mut db) = connected_database(config)?;
-    db.projects(&config.email)?
+    let mut excluded = db.excluded_projects(&config.email)?;
+    let mut projects = db
+        .projects(&config.email)?
         .into_iter()
         .map(|(author, key, name, visibility, count)| {
+            let owned = author == config.email;
             Ok(HistoryProject {
+                excluded: owned && excluded.remove(&key).is_some(),
                 key,
                 name,
                 sessions: usize::try_from(count)?,
                 visibility: crate::model::parse_visibility(&visibility)?,
-                shared_by: (author != config.email).then_some(author),
+                shared_by: (!owned).then_some(author),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    // List excluded projects without archived sessions too, to change them back.
+    projects.extend(excluded.into_iter().map(|(key, name)| HistoryProject {
+        key,
+        name,
+        sessions: 0,
+        visibility: Visibility::Private,
+        shared_by: None,
+        excluded: true,
+    }));
+    Ok(projects)
+}
+
+/// Stop or resume syncing a project on every device. Archived data stays.
+pub fn set_project_excluded(
+    config: &Config,
+    project: &HistoryProject,
+    excluded: bool,
+) -> Result<()> {
+    if project.shared_by.is_some() {
+        bail!("Only your own projects can be excluded");
+    }
+    let _lock = sync_lock()?;
+    let (config, mut db) = connected_database(config)?;
+    db.transaction(|db| {
+        db.set_project_excluded(&config.email, &project.key, &project.name, excluded)
+    })
 }
 
 pub fn set_project_visibility(
@@ -461,11 +422,7 @@ pub fn remove_remote_project(config: &Config, project: &HistoryProject) -> Resul
 pub fn list_skills() -> Result<Vec<SkillView>> {
     let workspace = Workspace::new()?;
     let mut skills = BTreeMap::new();
-    collect_skills(
-        &workspace,
-        global_context(workspace.claude.home()),
-        &mut skills,
-    )?;
+    collect_skills(&workspace, workspace.global(), &mut skills)?;
     for root in workspace.roots()? {
         let context = project::context(Scope::Project, Some(&root), None)?;
         collect_skills(&workspace, context, &mut skills)?;
@@ -499,7 +456,7 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
     }
     for stored_resource in latest.into_values() {
         let resource = stored_resource.resource;
-        verify_remote(&resource)?;
+        resource.verify()?;
         let Some((name, relative)) = skill_path_parts(&resource.path) else {
             continue;
         };
@@ -540,18 +497,21 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
     Ok(skills.into_values().collect())
 }
 
-/// Local instruction files: the global file, then each known project's files.
-pub fn list_instructions() -> Result<Vec<InstructionSetView>> {
+/// Local instruction, memory or configuration files: the global ones, then each
+/// known project's files.
+pub fn list_documents(kind: ResourceKind) -> Result<Vec<DocumentSetView>> {
     let workspace = Workspace::new()?;
-    let mut sets = Vec::new();
-    let global = global_context(workspace.claude.home());
-    let mut contexts = vec![global];
-    for root in workspace.roots()? {
-        contexts.push(project::context(Scope::Project, Some(&root), None)?);
+    let mut contexts = vec![workspace.global()];
+    let checkouts = workspace.checkouts()?;
+    if kind == ResourceKind::Memory {
+        contexts.extend(workspace.memory_contexts(&checkouts));
+    } else {
+        contexts.extend(checkouts.into_iter().map(|checkout| checkout.context));
     }
+    let mut sets = Vec::new();
     for context in contexts {
         let files = workspace
-            .discover(&context, ResourceSelection::Instructions)?
+            .discover(&context, kind.into())?
             .into_iter()
             .filter_map(|resource| {
                 let content = String::from_utf8(resource.content).ok()?;
@@ -566,24 +526,25 @@ pub fn list_instructions() -> Result<Vec<InstructionSetView>> {
             continue;
         }
         let project = context.scope == Scope::Project;
-        sets.push(InstructionSetView {
+        sets.push(DocumentSetView {
+            kind,
             id: format!("{}:{}", context.scope, context.project_root.display()),
-            name: instruction_set_name(&context),
+            name: document_set_name(&context),
             scope: context.scope,
             project_key: context.project_key.clone(),
             project_path: project.then(|| context.project_root.display().to_string()),
             author_email: None,
             visibility: Visibility::Private,
             sync_version: 0,
-            files: sorted_instruction_files(files),
+            files: sorted_documents(files),
         });
     }
     Ok(sets)
 }
 
-/// Archived instruction files grouped by author and scope. Projects are named
+/// Archived files of one kind grouped by author and scope. Projects are named
 /// after a local checkout or the name recorded with their sessions.
-pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetView>> {
+pub fn list_remote_documents(config: &Config, kind: ResourceKind) -> Result<Vec<DocumentSetView>> {
     let workspace = Workspace::new()?;
     let (config, mut database) = connected_database(config)?;
     let mut names = BTreeMap::new();
@@ -592,12 +553,12 @@ pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetVie
     }
     for root in workspace.roots()? {
         let context = project::context(Scope::Project, Some(&root), None)?;
-        names.insert(context.project_key.clone(), instruction_set_name(&context));
+        names.insert(context.project_key.clone(), document_set_name(&context));
     }
     let mut sets = BTreeMap::new();
-    for stored in database.instructions(&config.email)? {
+    for stored in database.documents(&config.email, kind)? {
         let resource = stored.resource;
-        verify_remote(&resource)?;
+        resource.verify()?;
         let Ok(content) = String::from_utf8(resource.content) else {
             continue;
         };
@@ -614,19 +575,18 @@ pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetVie
                 )
             }),
         };
-        let set = sets
-            .entry(key.clone())
-            .or_insert_with(|| InstructionSetView {
-                id: key,
-                name,
-                scope: stored.scope,
-                project_key: stored.project_key,
-                project_path: None,
-                author_email: Some(resource.author_email),
-                visibility: resource.visibility,
-                sync_version: resource.sync_version,
-                files: Vec::new(),
-            });
+        let set = sets.entry(key.clone()).or_insert_with(|| DocumentSetView {
+            kind,
+            id: key,
+            name,
+            scope: stored.scope,
+            project_key: stored.project_key,
+            project_path: None,
+            author_email: Some(resource.author_email),
+            visibility: resource.visibility,
+            sync_version: resource.sync_version,
+            files: Vec::new(),
+        });
         set.sync_version = set.sync_version.max(resource.sync_version);
         set.files.push(SkillFileView {
             title: resource.path.clone(),
@@ -637,27 +597,124 @@ pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetVie
     Ok(sets
         .into_values()
         .map(|mut set| {
-            set.files = sorted_instruction_files(set.files);
+            set.files = sorted_documents(set.files);
             set
         })
         .collect())
 }
 
-/// Remove the user's archived instruction files for one scope. Local files
-/// stay; sync skips them until they are edited after the removal.
-pub fn remove_remote_instructions(config: &Config, set: &InstructionSetView) -> Result<usize> {
+/// Remove the user's archived files of one kind and scope. Local files stay;
+/// sync skips them until they are edited after the removal.
+pub fn remove_remote_documents(config: &Config, set: &DocumentSetView) -> Result<usize> {
     let _lock = sync_lock()?;
     let (config, mut db) = connected_database(config)?;
     if set.author_email.as_deref() != Some(config.email.as_str()) {
-        bail!("Only the author can remove these instructions from the archive");
+        bail!("Only the author can remove these files from the archive");
     }
     db.transaction(|db| {
-        db.remove_instructions(
+        db.remove_documents(
             &config.email,
+            set.kind,
             set.scope,
             &set.project_key,
             SystemTime::now(),
         )
+    })
+}
+
+/// Older copies kept for one set of files, or for the transcripts of a project.
+#[derive(Clone, Debug)]
+pub enum VersionsOf {
+    /// `path` limits the list to one file.
+    Documents {
+        kind: ResourceKind,
+        scope: Scope,
+        project_key: String,
+        path: Option<String>,
+    },
+    Sessions {
+        project_key: String,
+    },
+}
+
+/// Newest first.
+pub fn list_versions(config: &Config, wanted: &VersionsOf) -> Result<Vec<FileVersion>> {
+    let (config, mut db) = connected_database(config)?;
+    match wanted {
+        VersionsOf::Documents {
+            kind,
+            scope,
+            project_key,
+            path,
+        } => {
+            let key = match scope {
+                Scope::Global => "",
+                Scope::Project => project_key,
+            };
+            let mut versions = db.versions(&config.email, *kind, *scope, key)?;
+            versions.retain(|version| path.as_ref().is_none_or(|path| version.file.path == *path));
+            Ok(versions)
+        }
+        VersionsOf::Sessions { project_key } => {
+            let mut sessions = BTreeSet::from_iter(indexed_sessions(project_key)?);
+            sessions.extend(
+                db.session_files(&config.email)?
+                    .iter()
+                    .filter(|file| file.project_key == *project_key)
+                    .filter_map(|file| session_id(&file.path).map(str::to_owned)),
+            );
+            let kind = ResourceKind::Histories;
+            let mut versions = db.versions(&config.email, kind, Scope::Global, "")?;
+            versions.retain(|version| {
+                session_id(&version.file.path).is_some_and(|id| sessions.contains(id))
+            });
+            Ok(versions)
+        }
+    }
+}
+
+/// Make an older copy the current one on every device, in the same transaction
+/// as the sync that writes it to disk. The copy it replaces is kept.
+pub fn restore_version(config: &Config, version: &FileVersion) -> Result<SyncResult> {
+    recorded(config, |db, author| {
+        let content = db.version_content(author, &version.id)?;
+        let file = &version.file;
+        // A project and the global archive hold a transcript under paths that
+        // differ only in the folder.
+        let mut targets = BTreeSet::from([(file.project_key.clone(), file.path.clone())]);
+        if file.kind == ResourceKind::Histories {
+            let key = history_key(&file.path);
+            targets = db
+                .session_files(author)?
+                .into_iter()
+                .filter(|stored| history_key(&stored.path) == key)
+                .map(|stored| (stored.project_key, stored.path))
+                .collect();
+            if targets.is_empty() {
+                bail!("This session is no longer in the archive");
+            }
+        }
+        let excluded = db.excluded_projects(author)?;
+        if targets.iter().any(|(key, _)| excluded.contains_key(key)) {
+            bail!("This project never syncs, so an old copy cannot be restored");
+        }
+        for (project_key, path) in targets {
+            let context = SyncContext {
+                scope: if project_key.is_empty() {
+                    Scope::Global
+                } else {
+                    Scope::Project
+                },
+                project_root: PathBuf::new(),
+                project_key,
+            };
+            let target = FileId {
+                path,
+                ..file.clone()
+            };
+            documents::restore(db, author, &context, &target, content.clone())?;
+        }
+        Ok(())
     })
 }
 
@@ -674,7 +731,7 @@ pub fn remove_codex_data(config: &Config) -> Result<u64> {
     database.remove_codex_data(&config.email)
 }
 
-fn instruction_set_name(context: &SyncContext) -> String {
+fn document_set_name(context: &SyncContext) -> String {
     match context.scope {
         Scope::Global => "Global".into(),
         Scope::Project => context
@@ -687,7 +744,7 @@ fn instruction_set_name(context: &SyncContext) -> String {
 }
 
 /// Root file first, then nested files by path.
-fn sorted_instruction_files(mut files: Vec<SkillFileView>) -> Vec<SkillFileView> {
+fn sorted_documents(mut files: Vec<SkillFileView>) -> Vec<SkillFileView> {
     files.sort_by(|left, right| {
         (left.path.contains('/'), &left.path).cmp(&(right.path.contains('/'), &right.path))
     });
@@ -727,138 +784,160 @@ pub fn load_session(path: &str) -> Result<ChatSession> {
     read_session(&validated_session_path(&root, Path::new(path))?)
 }
 
+/// One explicit push, pull or project sync, with the state a full sync uses.
+fn with_run<T>(
+    config: &Config,
+    scope: Scope,
+    project_root: Option<&str>,
+    project_key: Option<&str>,
+    kind: ResourceKind,
+    task: impl FnOnce(&mut Run<'_>, &SessionPlan, &mut Database, &SyncContext) -> Result<T>,
+) -> Result<(T, SessionPlan, Workspace)> {
+    let mut context = requested_context(scope, project_root, project_key)?;
+    let _lock = sync_lock()?;
+    let workspace = Workspace::new()?;
+    if kind == ResourceKind::Memory {
+        context.project_root = project::main_checkout(&context.project_root);
+        if !workspace
+            .claude
+            .uses_memory_directory(&context.project_root)
+        {
+            bail!("Memory of this project is kept in a custom location and does not sync");
+        }
+    }
+    let checkouts = workspace.checkouts()?;
+    let (config, mut database) = connected_database(config)?;
+    let (value, plan, manifest) = database.transaction(|database| {
+        let (plan, mut run) = SessionPlan::prepare(&workspace, &config, &checkouts, database)?;
+        run.refuse_excluded(&context)?;
+        let value = task(&mut run, &plan, database, &context)?;
+        Ok((value, plan, run.manifest))
+    })?;
+    manifest.save()?;
+    Ok((value, plan, workspace))
+}
+
 pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
-    let selection = sync_selection(&request.resource)?;
-    validate_skill_selection(selection, request.skill_name.as_deref())?;
-    let context = requested_context(
+    let kind = sync_kind(&request.resource)?;
+    validate_skill_selection(kind, request.skill_name.as_deref())?;
+    let (result, ..) = with_run(
+        config,
         request.scope,
         request.project_root.as_deref(),
         request.project_key.as_deref(),
+        kind,
+        |run, _, database, context| {
+            let mut result = SyncResult::default();
+            let mut local = run.workspace.discover(context, kind.into())?;
+            filter_local_skill(&mut local, request.skill_name.as_deref())?;
+            let mut local = latest_local(local);
+            local.retain(|_, file| !run.excluded.session(&file.path));
+            let previous = if kind == ResourceKind::Histories {
+                BTreeMap::new()
+            } else {
+                let rows =
+                    database.pull(run.author, run.author, context, Some(kind), Rows::Index)?;
+                latest_remote(rows)
+            };
+            if is_document(kind) {
+                for (key, file) in &local {
+                    run.upload(database, context, file, previous.get(key), &mut result)?;
+                }
+                return Ok(result);
+            }
+            let uploads = local
+                .iter_mut()
+                .map(|(key, resource)| {
+                    let visibility = previous.get(key).map_or(Visibility::Private, |row| {
+                        resource.path.clone_from(&row.path);
+                        row.visibility
+                    });
+                    (&*resource, visibility)
+                })
+                .collect::<Vec<_>>();
+            result.uploaded += database.push_with_visibility(run.author, context, &uploads)?;
+            Ok(result)
+        },
     )?;
-    let _lock = sync_lock()?;
-    let workspace = Workspace::new()?;
-    let (config, mut database) = connected_database(config)?;
-    database.transaction(|database| {
-        let mut result = SyncResult::default();
-        let mut local = workspace.discover(&context, selection)?;
-        filter_local_skill(&mut local, request.skill_name.as_deref())?;
-        let mut local = latest_local(local);
-        let previous = if selection != ResourceSelection::Histories {
-            latest_remote(database.pull(
-                &config.email,
-                &config.email,
-                &context,
-                selection.exact(),
-                Rows::Index,
-            )?)
-        } else {
-            BTreeMap::new()
-        };
-        let uploads = local
-            .iter_mut()
-            .map(|(key, resource)| {
-                let visibility = previous.get(key).map_or(Visibility::Private, |row| {
-                    resource.path.clone_from(&row.path);
-                    row.visibility
-                });
-                (&*resource, visibility)
-            })
-            .collect::<Vec<_>>();
-        result.uploaded += database.push_with_visibility(&config.email, &context, &uploads)?;
-        result.resources = list_for_context(database, &config, &context, selection)?;
-        Ok(result)
-    })
+    Ok(result)
 }
 
 pub fn pull(config: &Config, request: PullRequest) -> Result<SyncResult> {
-    let selection = sync_selection(&request.resource)?;
-    validate_skill_selection(selection, request.skill_name.as_deref())?;
-    let context = requested_context(
+    let kind = sync_kind(&request.resource)?;
+    validate_skill_selection(kind, request.skill_name.as_deref())?;
+    let (result, ..) = with_run(
+        config,
         request.scope,
         request.project_root.as_deref(),
         request.project_key.as_deref(),
-    )?;
-    let _lock = sync_lock()?;
-    let workspace = Workspace::new()?;
-    let (config, mut database) = connected_database(config)?;
-    database.transaction(|database| {
-        let author = request.author.as_deref().unwrap_or(&config.email);
-        let mut result = SyncResult::default();
-        let mut remote = database.pull(
-            &config.email,
-            author,
-            &context,
-            selection.exact(),
-            Rows::Full,
-        )?;
-        filter_remote_skill(&mut remote, request.skill_name.as_deref())?;
-        let archived = remote.len();
-        remote.retain(|row| !workspace.tracked_by_git(&context, row.kind, &row.path));
-        if remote.is_empty() && archived > 0 {
-            bail!("Git tracks these files in this checkout; pull them with Git instead");
-        }
-
-        let mut local_hashes = HashMap::<_, BTreeSet<_>>::new();
-        for resource in workspace.discover(&context, selection)? {
-            local_hashes
-                .entry(resource_key(resource.kind, &resource.path))
-                .or_default()
-                .insert(resource.sha256());
-        }
-        let latest = latest_remote(remote);
-        if !request.overwrite {
-            result.conflicts += latest
-                .iter()
-                .filter(|(key, resource)| {
-                    local_hashes.get(*key).is_some_and(|hashes| {
-                        hashes.len() != 1 || !hashes.contains(&resource.sha256)
-                    })
-                })
-                .count();
-            if result.conflicts > 0 {
-                return Ok(result);
+        kind,
+        |run, _, database, context| {
+            let author = request.author.as_deref().unwrap_or(run.author);
+            let mut result = SyncResult::default();
+            let mut remote = database.pull(run.author, author, context, Some(kind), Rows::Full)?;
+            filter_remote_skill(&mut remote, request.skill_name.as_deref())?;
+            remote.retain(|row| !run.excluded.session(&row.path));
+            let archived = remote.len();
+            remote.retain(|row| !run.workspace.tracked_by_git(context, row.kind, &row.path));
+            if remote.is_empty() && archived > 0 {
+                bail!("Git tracks these files in this checkout; pull them with Git instead");
             }
-        }
-        for resource in latest.into_values() {
-            verify_remote(&resource)?;
-            workspace.write(&context, &resource, &mut result)?;
-        }
-        result.resources = list_for_context(database, &config, &context, selection)?;
-        if selection == ResourceSelection::Histories {
-            clear_session_cache();
-        }
-        Ok(result)
-    })
+            let local = latest_local(run.workspace.discover(context, kind.into())?);
+            let latest = latest_remote(remote);
+            if !request.overwrite {
+                result.conflicts += latest
+                    .iter()
+                    .filter(|(key, row)| {
+                        local
+                            .get(*key)
+                            .is_some_and(|file| file.sha256() != row.sha256)
+                    })
+                    .count();
+                if result.conflicts > 0 {
+                    return Ok(result);
+                }
+            }
+            for (key, resource) in latest {
+                if is_document(kind) {
+                    run.download(database, context, &resource, local.get(&key), &mut result)?;
+                } else {
+                    resource.verify()?;
+                    result.record(run.workspace.write(context, &resource)?);
+                }
+            }
+            if kind == ResourceKind::Histories {
+                clear_session_cache();
+            }
+            Ok(result)
+        },
+    )?;
+    Ok(result)
 }
 
 pub fn sync_history(config: &Config, request: HistorySyncRequest) -> Result<SyncResult> {
-    let context = requested_context(
+    let kind = ResourceKind::Histories;
+    let (mut result, plan, workspace) = with_run(
+        config,
         Scope::Project,
         Some(&request.project_root),
         request.project_key.as_deref(),
+        kind,
+        |run, _, database, context| sync_context(run, database, context, kind),
     )?;
-    let _lock = sync_lock()?;
-    let workspace = Workspace::new()?;
-    let (config, mut database) = connected_database(config)?;
-    let (plan, mut result) = database.transaction(|database| {
-        let plan = SessionPlan::prepare(&workspace, &config, database)?;
-        let result = sync_context(
-            &workspace,
-            &config,
-            database,
-            &context,
-            ResourceSelection::Histories,
-        )?;
-        Ok((plan, result))
-    })?;
     plan.apply(&workspace, &mut result)?;
     Ok(result)
 }
 
-/// Synchronize owned skills, `AGENTS.md` files and histories, preserving existing visibility.
 /// Sync everything in both directions and remember when it last worked.
 pub fn sync_all(config: &Config) -> Result<SyncResult> {
-    let result = sync_everything(config);
+    recorded(config, |_, _| Ok(()))
+}
+
+fn recorded(
+    config: &Config,
+    first: impl FnOnce(&mut Database, &str) -> Result<()>,
+) -> Result<SyncResult> {
+    let result = sync_everything(config, first);
     let cancelled = crate::operation::check().is_err();
     if !cancelled {
         // The outcome matters more than the note about it.
@@ -867,73 +946,92 @@ pub fn sync_all(config: &Config) -> Result<SyncResult> {
     result
 }
 
-fn sync_everything(config: &Config) -> Result<SyncResult> {
+/// `first` changes the archive in the transaction of the sync that follows it.
+fn sync_everything(
+    config: &Config,
+    first: impl FnOnce(&mut Database, &str) -> Result<()>,
+) -> Result<SyncResult> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
-    let mut contexts = Vec::new();
-    for root in workspace.roots()? {
-        contexts.push(project::context(Scope::Project, Some(&root), None)?);
-    }
-    contexts.push(global_context(workspace.claude.home()));
+    let checkouts = workspace.checkouts()?;
     let (config, mut database) = connected_database(config)?;
-    let (plan, mut total) = database.transaction(|database| {
-        let plan = SessionPlan::prepare(&workspace, &config, database)?;
+    let (plan, mut total, manifest) = database.transaction(|database| {
+        first(database, &config.email)?;
+        let (plan, mut run) = SessionPlan::prepare(&workspace, &config, &checkouts, database)?;
         let mut total = SyncResult::default();
-        for context in contexts {
-            for selection in [
-                ResourceSelection::Skills,
-                ResourceSelection::Instructions,
-                ResourceSelection::Histories,
-            ] {
-                let result = sync_context(&workspace, &config, database, &context, selection)
-                    .with_context(|| {
-                        format!(
-                            "sync failed for {} {} ({selection:?})",
-                            context.scope,
-                            context.project_root.display()
-                        )
-                    })?;
-                total.add(result);
-            }
+        let synced = |context: &SyncContext| !run.excluded.project(&context.project_key);
+        let memories = workspace.memory_contexts(&checkouts);
+        let work: Vec<_> = checkouts
+            .iter()
+            .filter(|checkout| synced(&checkout.context) && synced(&checkout.main))
+            .flat_map(|checkout| {
+                [
+                    ResourceKind::Skills,
+                    ResourceKind::Instructions,
+                    ResourceKind::Histories,
+                ]
+                .map(|kind| (checkout.context.clone(), kind))
+            })
+            .chain(
+                memories
+                    .into_iter()
+                    .filter(synced)
+                    .map(|context| (context, ResourceKind::Memory)),
+            )
+            .chain(
+                [
+                    ResourceKind::Skills,
+                    ResourceKind::Instructions,
+                    ResourceKind::Histories,
+                ]
+                .map(|kind| (workspace.global(), kind)),
+            )
+            .collect();
+        for (context, kind) in work {
+            let result = if is_document(kind) {
+                run.sync(database, &context, kind)
+            } else {
+                sync_context(&mut run, database, &context, kind)
+            };
+            total.add(result.with_context(|| {
+                format!(
+                    "sync failed for {} {} ({kind})",
+                    context.scope,
+                    context.project_root.display()
+                )
+            })?);
         }
-        Ok((plan, total))
+        Ok((plan, total, run.manifest))
     })?;
+    manifest.save()?;
     plan.apply(&workspace, &mut total)?;
     Ok(total)
 }
 
+/// Sync skills or sessions: the newest copy of each file wins.
 fn sync_context(
-    workspace: &Workspace,
-    config: &Config,
+    run: &mut Run<'_>,
     database: &mut Database,
     context: &SyncContext,
-    selection: ResourceSelection,
+    kind: ResourceKind,
 ) -> Result<SyncResult> {
     let mut result = SyncResult::default();
-    let mut local = latest_local(workspace.discover(context, selection)?);
-    let mut listed = database.pull(
-        &config.email,
-        &config.email,
-        context,
-        selection.exact(),
-        Rows::Index,
-    )?;
+    let workspace = run.workspace;
+    let mut local = latest_local(workspace.discover(context, kind.into())?);
+    let mut listed = database.pull(run.author, run.author, context, Some(kind), Rows::Index)?;
     listed.retain(|row| !workspace.tracked_by_git(context, row.kind, &row.path));
-    if selection == ResourceSelection::Skills && context.scope == Scope::Global {
+    if kind == ResourceKind::Skills && context.scope == Scope::Global {
         let managed: Vec<_> = listed
             .extract_if(.., |row| is_managed_skill_path(&row.path))
             .map(|row| (context.scope, String::new(), row.path))
             .collect();
-        database.delete_files(&config.email, ResourceKind::Skills, &managed)?;
+        database.delete_files(run.author, ResourceKind::Skills, &managed)?;
     }
+    local.retain(|_, file| !run.excluded.session(&file.path));
+    listed.retain(|row| !run.excluded.session(&row.path));
     let mut remote = latest_remote(listed);
-    skip_removed(
-        &mut local,
-        &remote,
-        &database.removals(&config.email)?,
-        context,
-    );
-    if selection == ResourceSelection::Histories {
+    skip_removed(&mut local, &remote, &run.removals, context);
+    if kind == ResourceKind::Histories {
         for (key, row) in &remote {
             if !local.contains_key(key)
                 && let Some(existing) = workspace.claude.existing_history(context, row)?
@@ -941,15 +1039,7 @@ fn sync_context(
                 local.insert(key.clone(), existing);
             }
         }
-        merge_prompt_history(
-            workspace,
-            config,
-            database,
-            context,
-            &mut local,
-            &mut remote,
-            &mut result,
-        )?;
+        merge_prompt_history(run, database, context, &mut local, &mut remote, &mut result)?;
     }
     let mut uploads = Vec::new();
     for (key, resource) in &mut local {
@@ -959,23 +1049,38 @@ fn sync_context(
                 resource.path.clone_from(&row.path);
                 row.visibility
             });
+            if let Some(row) = previous
+                && kind == ResourceKind::Histories
+                && !extends(&resource.content, row)
+            {
+                let row = database.fetch(run.author, context, row)?;
+                row.verify()?;
+                keep_lost_lines(run, database, &row.path, &row.content, &resource.content)
+                    .map(|kept| result.kept += kept)?;
+            }
             uploads.push((&*resource, visibility));
         }
     }
-    result.uploaded += database.push_with_visibility(&config.email, context, &uploads)?;
+    result.uploaded += database.push_with_visibility(run.author, context, &uploads)?;
     for (key, resource) in &remote {
         let direction = history_direction(local.get(key), Some(resource));
         match direction {
             HistoryDirection::Upload => {}
             HistoryDirection::Unchanged => result.unchanged += 1,
             HistoryDirection::Download => {
-                let resource = database.fetch(&config.email, context, resource)?;
-                verify_remote(&resource)?;
-                workspace.write(context, &resource, &mut result)?;
+                let resource = database.fetch(run.author, context, resource)?;
+                resource.verify()?;
+                if let Some(file) = local.get(key)
+                    && kind == ResourceKind::Histories
+                {
+                    let (path, winner) = (&resource.path, &resource.content);
+                    result.kept += keep_lost_lines(run, database, path, &file.content, winner)?;
+                }
+                result.record(workspace.write(context, &resource)?);
             }
         }
     }
-    if selection == ResourceSelection::Histories {
+    if kind == ResourceKind::Histories {
         if context.scope == Scope::Project {
             let paths: BTreeSet<_> = local
                 .values()
@@ -987,24 +1092,62 @@ fn sync_context(
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            database.record_project(&config.email, &context.project_key, &name)?;
+            database.record_project(run.author, &context.project_key, &name)?;
             if !paths.is_empty() {
-                save_project_sessions(context, paths)?;
+                save_project_sessions(&context.project_key, paths)?;
             }
         }
         if result.written > 0 || result.metadata_updated > 0 {
             clear_session_cache();
         }
     }
-    result.resources = list_for_context(database, config, context, selection)?;
     Ok(result)
+}
+
+/// Whether `content` only adds to an archived file, judged without a download.
+fn extends(content: &[u8], row: &RemoteResource) -> bool {
+    usize::try_from(row.size)
+        .ok()
+        .and_then(|size| content.get(..size))
+        .is_some_and(|start| sha256(start) == row.sha256)
+}
+
+/// A session continued on two devices has two endings and only one of them can
+/// win. Keep the other when it holds lines the winner lacks.
+fn keep_lost_lines(
+    run: &Run<'_>,
+    database: &mut Database,
+    path: &str,
+    loser: &[u8],
+    winner: &[u8],
+) -> Result<usize> {
+    if !merge::loses_lines(loser, winner) {
+        return Ok(0);
+    }
+    let file = FileId {
+        kind: ResourceKind::Histories,
+        scope: Scope::Global,
+        project_key: String::new(),
+        path: path.to_owned(),
+    };
+    // The project and the global archive hold the same transcript.
+    Ok(usize::from(
+        database.save_version(run.author, &file, loser)?,
+    ))
+}
+
+fn is_document(kind: ResourceKind) -> bool {
+    match kind {
+        ResourceKind::Instructions | ResourceKind::Memory | ResourceKind::Config => true,
+        ResourceKind::Skills | ResourceKind::Histories => false,
+    }
 }
 
 /// Combine the prompts of both copies when they differ. Every device appends to
 /// this file, so keeping only the newest copy would lose the others' prompts.
+/// Prompts of excluded projects stay in the local file only.
 fn merge_prompt_history(
-    workspace: &Workspace,
-    config: &Config,
+    run: &Run<'_>,
     database: &mut Database,
     context: &SyncContext,
     local: &mut ResourceMap<LocalResource>,
@@ -1012,18 +1155,23 @@ fn merge_prompt_history(
     result: &mut SyncResult,
 ) -> Result<()> {
     let key = resource_key(ResourceKind::Histories, PROMPT_HISTORY);
-    let (Some(mine), Some(theirs)) = (local.get(&key), remote.get(&key)) else {
+    let Some(mine) = local.get_mut(&key) else {
+        return Ok(());
+    };
+    let Some(theirs) = remote.get(&key) else {
+        mine.content = run.excluded.shared_prompts(&mine.content);
         return Ok(());
     };
     if mine.sha256() == theirs.sha256 {
         return Ok(());
     }
-    let theirs = database.fetch(&config.email, context, theirs)?;
-    verify_remote(&theirs)?;
+    let theirs = database.fetch(run.author, context, theirs)?;
+    theirs.verify()?;
     // Read the file again: open sessions keep appending to it.
     let current = fs::read(&mine.source)
         .with_context(|| format!("could not read {}", mine.source.display()))?;
     let merged = merge::prompts(&current, &theirs.content);
+    let shared = merge::prompts(&run.excluded.shared_prompts(&current), &theirs.content);
     let modified_at = match &theirs.modified_at {
         Some(modified_at) if merged == theirs.content => *modified_at,
         _ if merged == current => mine.modified_at,
@@ -1036,16 +1184,16 @@ fn merge_prompt_history(
             modified_at: Some(modified_at),
             ..theirs.clone()
         };
-        workspace.write(context, &resource, result)?;
+        result.record(run.workspace.write(context, &resource)?);
     }
-    if merged != theirs.content {
+    if shared != theirs.content {
         let resource = LocalResource {
-            content: merged,
+            content: shared,
             modified_at,
             ..mine.clone()
         };
         result.uploaded += database.push_with_visibility(
-            &config.email,
+            run.author,
             context,
             &[(&resource, Visibility::Private)],
         )?;
@@ -1057,7 +1205,7 @@ fn merge_prompt_history(
 
 type ResourceMap<T> = BTreeMap<(&'static str, String), T>;
 
-/// The removal a local file falls under: its skill, session or instruction file.
+/// The removal a local file falls under: its skill or session.
 fn removal_group(
     resource_kind: ResourceKind,
     path: &str,
@@ -1074,11 +1222,8 @@ fn removal_group(
         ResourceKind::Histories => {
             session_id(path).map(|id| (resource_kind, String::new(), id.to_owned()))
         }
-        ResourceKind::Instructions => Some((
-            resource_kind,
-            context.database_project_key().to_owned(),
-            path.to_owned(),
-        )),
+        // Documents compare each file with its last shared copy instead.
+        _ => None,
     }
 }
 
@@ -1148,22 +1293,10 @@ fn sync_lock() -> Result<fs::File> {
 
 fn resource_key(kind: ResourceKind, path: &str) -> (&'static str, String) {
     let path = match kind {
-        ResourceKind::Skills | ResourceKind::Instructions => path.to_owned(),
         ResourceKind::Histories => history_key(path),
+        _ => path.to_owned(),
     };
     (kind.as_str(), path)
-}
-
-/// Claude stores transcripts under an encoded working directory that differs
-/// between devices. Match them by session file instead of by that directory.
-fn history_key(path: &str) -> String {
-    match path
-        .strip_prefix("claude/projects/")
-        .and_then(|rest| rest.split_once('/'))
-    {
-        Some((_, session)) => format!("claude/projects/*/{session}"),
-        None => path.to_owned(),
-    }
 }
 
 fn latest_local(resources: Vec<LocalResource>) -> BTreeMap<(&'static str, String), LocalResource> {
@@ -1233,44 +1366,6 @@ fn project_view(context: SyncContext, sessions: &[&SessionSummary]) -> ProjectVi
     }
 }
 
-fn project_sessions_path(context: &SyncContext) -> Result<PathBuf> {
-    Ok(config_path()?
-        .with_file_name("project-sessions")
-        .join(format!("{}.json", sha256(context.project_key.as_bytes()))))
-}
-
-fn read_project_sessions(context: &SyncContext) -> Result<BTreeSet<String>> {
-    let path = project_sessions_path(context)?;
-    match fs::read(&path) {
-        Ok(content) => serde_json::from_slice::<BTreeSet<String>>(&content)
-            .map(|paths| paths.iter().map(|path| history_key(path)).collect())
-            .with_context(|| format!("could not parse {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
-    }
-}
-
-fn save_project_sessions(context: &SyncContext, paths: BTreeSet<String>) -> Result<()> {
-    let mut indexed = read_project_sessions(context)?;
-    let previous_count = indexed.len();
-    indexed.extend(paths.iter().map(|path| history_key(path)));
-    if indexed.len() == previous_count {
-        return Ok(());
-    }
-    let path = project_sessions_path(context)?;
-    let parent = path
-        .parent()
-        .context("project sessions index has no parent")?;
-    crate::operation::before_write(&path)?;
-    fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&serde_json::to_vec(&indexed)?)?;
-    temporary
-        .persist(&path)
-        .with_context(|| format!("could not replace {}", path.display()))?;
-    Ok(())
-}
-
 fn visible_skill_file(path: &str) -> bool {
     if path.split('/').any(|part| part.starts_with('.')) {
         return false;
@@ -1335,14 +1430,11 @@ fn sort_skill_files(files: &mut [SkillFileView]) {
     });
 }
 
-fn validate_skill_selection(
-    selection: ResourceSelection,
-    requested_name: Option<&str>,
-) -> Result<()> {
+fn validate_skill_selection(kind: ResourceKind, requested_name: Option<&str>) -> Result<()> {
     let Some(name) = requested_name else {
         return Ok(());
     };
-    if selection != ResourceSelection::Skills {
+    if kind != ResourceKind::Skills {
         bail!("an individual skill can only be selected for skill sync");
     }
     if name.trim().is_empty() || name.contains(['/', '\\']) {
@@ -1375,16 +1467,6 @@ fn filter_remote_skill(
     resources.retain(|resource| skill_name(&resource.path) == Some(name));
     if resources.is_empty() {
         bail!("remote skill `{name}` was not found");
-    }
-    Ok(())
-}
-
-fn verify_remote(resource: &crate::model::RemoteResource) -> Result<()> {
-    if sha256(&resource.content) != resource.sha256 {
-        bail!(
-            "downloaded resource {} failed its integrity check",
-            resource.path
-        );
     }
     Ok(())
 }
@@ -1431,29 +1513,10 @@ fn history_direction(
     }
 }
 
-fn list_for_context(
-    database: &mut Database,
-    config: &Config,
-    context: &SyncContext,
-    selection: ResourceSelection,
-) -> Result<Vec<ResourceSummary>> {
-    database.list(ListFilter {
-        viewer_email: &config.email,
-        scope: Some(context.scope),
-        kind: selection.exact(),
-        project_key: (context.scope == Scope::Project).then_some(context.database_project_key()),
-        visibility: None,
-        author: Some(&config.email),
-    })
-}
-
-fn sync_selection(value: &str) -> Result<ResourceSelection> {
+fn sync_kind(value: &str) -> Result<ResourceKind> {
     match value {
-        "skills" => Ok(ResourceSelection::Skills),
-        "histories" | "history" => Ok(ResourceSelection::Histories),
-        "instructions" => Ok(ResourceSelection::Instructions),
-        "all" => bail!("select skills, instructions or histories in the app"),
-        _ => bail!("unknown resource type `{value}`"),
+        "history" => Ok(ResourceKind::Histories),
+        _ => value.parse(),
     }
 }
 
@@ -1466,23 +1529,6 @@ fn requested_context(
         bail!("select a project before synchronizing project resources");
     }
     project::context(scope, project_root.map(Path::new), project_key)
-}
-
-fn global_context(home: &Path) -> SyncContext {
-    SyncContext {
-        scope: Scope::Global,
-        project_root: home.to_path_buf(),
-        project_key: String::new(),
-    }
-}
-
-fn path_belongs_to(candidate: &str, root: &Path) -> bool {
-    if candidate.is_empty() {
-        return false;
-    }
-    let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| PathBuf::from(candidate));
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    candidate.starts_with(root)
 }
 
 #[cfg(test)]
@@ -1511,6 +1557,7 @@ mod tests {
             visibility: Visibility::Private,
             author_email: "author@example.com".to_owned(),
             sync_version: 1,
+            size: content.len() as u64,
             modified_at,
         }
     }
@@ -1537,7 +1584,11 @@ mod tests {
             modified_at: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
             ..resource(kind, path)
         };
-        let global = global_context(Path::new("/claude"));
+        let global = SyncContext {
+            scope: Scope::Global,
+            project_root: "/claude".into(),
+            project_key: String::new(),
+        };
         let removal = |kind, name: &str| crate::db::Removal {
             kind,
             project_key: String::new(),
@@ -1549,7 +1600,6 @@ mod tests {
             removal(ResourceKind::Skills, "edited"),
             removal(ResourceKind::Skills, "pushed"),
             removal(ResourceKind::Histories, "s1"),
-            removal(ResourceKind::Instructions, "AGENTS.md"),
         ];
         let mut local = latest_local(vec![
             at(50, ResourceKind::Skills, "skills/old/SKILL.md"),
@@ -1565,7 +1615,6 @@ mod tests {
             ),
             at(50, ResourceKind::Histories, "claude/projects/p/s2.jsonl"),
             at(50, ResourceKind::Histories, "claude/history.jsonl"),
-            at(50, ResourceKind::Instructions, "AGENTS.md"),
         ]);
         let remote = latest_remote(vec![crate::model::RemoteResource {
             kind: ResourceKind::Skills,
@@ -1591,10 +1640,21 @@ mod tests {
     }
 
     #[test]
-    fn only_skill_instruction_and_history_sync_is_accepted() {
-        assert!(sync_selection("instructions").is_ok());
-        assert!(sync_selection("all").is_err());
-        assert!(sync_selection("tools").is_err());
+    fn unknown_resource_types_are_refused() {
+        assert_eq!(sync_kind("memory").unwrap(), ResourceKind::Memory);
+        assert_eq!(sync_kind("history").unwrap(), ResourceKind::Histories);
+        assert!(sync_kind("all").is_err());
+        assert!(sync_kind("tools").is_err());
+    }
+
+    #[test]
+    fn a_transcript_that_only_grew_needs_no_old_copy() {
+        let mut row = remote_history(b"1\n2\n", None);
+        assert!(extends(b"1\n2\n3\n", &row));
+        assert!(!extends(b"1\nx\n3\n", &row));
+        assert!(!extends(b"1\n", &row));
+        row.size = u64::MAX;
+        assert!(!extends(b"1\n", &row));
     }
 
     #[test]
@@ -1617,8 +1677,8 @@ mod tests {
 
     #[test]
     fn individual_skill_name_cannot_escape_its_directory() {
-        assert!(validate_skill_selection(ResourceSelection::Skills, Some("../secret")).is_err());
-        assert!(validate_skill_selection(ResourceSelection::Histories, Some("skill")).is_err());
+        assert!(validate_skill_selection(ResourceKind::Skills, Some("../secret")).is_err());
+        assert!(validate_skill_selection(ResourceKind::Histories, Some("skill")).is_err());
     }
 
     #[test]

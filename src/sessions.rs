@@ -119,7 +119,21 @@ pub(crate) struct LocalSession {
 }
 
 impl LocalSession {
-    fn transcript(&self) -> PathBuf {
+    #[cfg(test)]
+    pub fn new(id: &str, directory: &Path) -> Self {
+        Self {
+            id: id.to_owned(),
+            directory: directory.to_owned(),
+            active_at: SystemTime::now(),
+        }
+    }
+
+    /// The name of the folder that holds the session.
+    pub fn folder(&self) -> Option<&str> {
+        self.directory.file_name()?.to_str()
+    }
+
+    pub fn transcript(&self) -> PathBuf {
         self.directory.join(format!("{}.jsonl", self.id))
     }
 

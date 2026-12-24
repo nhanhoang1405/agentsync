@@ -151,7 +151,8 @@ pub(crate) fn session_cwd(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let candidate =
+        crate::project::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
     candidate.starts_with(root)
 }
 
@@ -288,6 +289,7 @@ mod tests {
             visibility: Visibility::Private,
             author_email: "author@example.com".to_owned(),
             sync_version: 1,
+            size: 0,
             modified_at: Some(modified_at),
         };
 

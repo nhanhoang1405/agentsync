@@ -83,6 +83,28 @@ impl ClaudeAdapter {
             .join(rest)
     }
 
+    /// Where sessions keep notes about the repository checked out at `root`.
+    fn memory_directory(&self, root: &Path) -> Option<PathBuf> {
+        let project = self
+            .home
+            .join("projects")
+            .join(self.local_project_directory(root)?);
+        Some(project.join("memory"))
+    }
+
+    /// Whether this device keeps its notes about `root` in the usual folder. A
+    /// link or a custom location is the user's own way to share them.
+    pub(crate) fn uses_memory_directory(&self, root: &Path) -> bool {
+        let relocated = fs::read(self.home.join("settings.json"))
+            .ok()
+            .and_then(|content| serde_json::from_slice::<serde_json::Value>(&content).ok())
+            .is_some_and(|settings| settings.get("autoMemoryDirectory").is_some());
+        !relocated
+            && self
+                .memory_directory(root)
+                .is_some_and(|directory| reject_symlink_ancestors(&self.home, &directory).is_ok())
+    }
+
     pub(crate) fn local_project_directory(&self, root: &Path) -> Option<String> {
         let name = project_directory_name(root);
         if name.len() <= MAX_DIRECTORY_NAME {
@@ -149,6 +171,19 @@ impl ClaudeAdapter {
                 |_| true,
             )?;
         }
+        if selection.includes(ResourceKind::Memory)
+            && context.scope == Scope::Project
+            && let Some(directory) = self.memory_directory(&context.project_root)
+        {
+            collect_tree(
+                &directory,
+                Path::new("memory"),
+                ResourceKind::Memory,
+                &mut discovery,
+                |entry| entry.depth() == 0 || !is_hidden(entry.path()),
+                |path| !is_hidden(path),
+            )?;
+        }
         if selection.includes(ResourceKind::Histories) {
             let history = self.home.join("history.jsonl");
             if context.scope == Scope::Global
@@ -211,6 +246,17 @@ impl ClaudeAdapter {
                 if resource.path.starts_with(".claude/skills/") =>
             {
                 Ok(context.project_root.join(&resource.path))
+            }
+            (Scope::Project, ResourceKind::Memory) => {
+                let relative = resource
+                    .path
+                    .strip_prefix("memory/")
+                    .filter(|rest| !rest.split('/').any(|part| part.starts_with('.')))
+                    .context("invalid memory path")?;
+                Ok(self
+                    .memory_directory(&context.project_root)
+                    .context("this checkout has no memory folder yet")?
+                    .join(relative))
             }
             (scope, ResourceKind::Histories) => {
                 let relative = resource
@@ -316,6 +362,11 @@ pub(crate) fn is_session_id(name: &str) -> bool {
             .all(|character| character.is_ascii_hexdigit() || character == '-')
 }
 
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
 fn is_companion_directory(name: &std::ffi::OsStr) -> bool {
     COMPANION_DIRECTORIES
         .iter()
@@ -371,6 +422,7 @@ mod tests {
             visibility: Visibility::Private,
             author_email: "author@example.com".to_owned(),
             sync_version: 1,
+            size: 0,
             modified_at: None,
         }
     }

@@ -19,9 +19,9 @@ from terminal_screen import Screen
 
 
 class TuiSession:
-    def __init__(self, binary, args=(), *, env=None, width=120, height=40, cwd=None):
+    def __init__(self, binary, args=(), *, env=None, width=120, height=40, cwd=None, config_dir=None):
         self._config = tempfile.TemporaryDirectory(prefix="rust-tui-smoke-")
-        self.config_dir = Path(self._config.name)
+        self.config_dir = Path(config_dir or self._config.name)
         self.screen = Screen(width, height)
         self.width, self.height = width, height
         self.master, slave = pty.openpty()

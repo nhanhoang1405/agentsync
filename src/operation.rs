@@ -82,6 +82,16 @@ pub fn before_write(path: &Path) -> Result<()> {
         Ok(())
     })
 }
+/// Delete a file; a failed operation puts it back.
+pub fn remove_file(path: &Path) -> Result<()> {
+    before_write(path)?;
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("could not remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
 pub fn written(path: &Path, digest: &str) {
     FILES.with_borrow_mut(|j| {
         if let Some(j) = j {

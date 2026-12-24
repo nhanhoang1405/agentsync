@@ -117,7 +117,8 @@ impl Status {
     }
 }
 
-fn span(duration: Duration) -> String {
+/// A short form such as `5m`, `3h` or `2d`.
+pub(crate) fn span(duration: Duration) -> String {
     let minutes = duration.as_secs() / 60;
     match minutes {
         0 => "<1m".into(),

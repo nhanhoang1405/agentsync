@@ -19,7 +19,12 @@ pub fn summary(result: &SyncResult) -> String {
         result.unchanged,
         result.conflicts
     );
-    for (label, count) in [("Relocated", result.relocated), ("Expired", result.expired)] {
+    for (label, count) in [
+        ("Deleted", result.deleted),
+        ("Relocated", result.relocated),
+        ("Expired", result.expired),
+        ("Old copies kept (F4)", result.kept),
+    ] {
         if count > 0 {
             text.push_str(&format!(" | {label}: {count}"));
         }

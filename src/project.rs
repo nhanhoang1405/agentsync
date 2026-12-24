@@ -20,7 +20,7 @@ pub fn context(
         Some(path) => path.to_path_buf(),
         None => env::current_dir().context("could not read the current directory")?,
     };
-    let start = fs::canonicalize(&start)
+    let start = canonicalize(&start)
         .with_context(|| format!("project directory {} does not exist", start.display()))?;
     if !start.is_dir() {
         bail!("project path {} is not a directory", start.display());
@@ -49,6 +49,22 @@ pub fn context(
         project_root: root,
         project_key,
     })
+}
+
+/// Resolve a path without the `\\?\` prefix Windows adds: Git rejects it, and
+/// session folders are named after the plain path.
+pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(path).map(plain)
+}
+
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}").into(),
+            None => rest.into(),
+        },
+        None => path,
+    }
 }
 
 fn find_git_root(start: &Path) -> Option<PathBuf> {
@@ -122,6 +138,26 @@ pub(crate) fn tracked_files(root: &Path, pathspecs: &[&str]) -> BTreeSet<String>
         .unwrap_or_default()
 }
 
+/// The main checkout of a linked worktree; any other directory as it is.
+pub(crate) fn main_checkout(root: &Path) -> PathBuf {
+    if !root.join(".git").is_file() {
+        return root.to_owned();
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|common| canonicalize(&root.join(common.trim_end())).ok())
+        // Submodules and bare repositories have no checkout around it.
+        .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
+        .and_then(|common| Some(common.parent()?.to_owned()))
+        .unwrap_or_else(|| root.to_owned())
+}
+
 fn git_remote(root: &Path) -> Option<String> {
     let output = Command::new("git")
         .args(["-C"])
@@ -147,6 +183,42 @@ mod tests {
             derive_project_key(Path::new("/work/My project")),
             "local-My-project"
         );
+    }
+
+    #[test]
+    fn windows_paths_lose_their_verbatim_prefix() {
+        for (path, expected) in [
+            (r"\\?\C:\code\app", r"C:\code\app"),
+            (r"\\?\UNC\server\share\app", r"\\server\share\app"),
+            ("/code/app", "/code/app"),
+        ] {
+            assert_eq!(plain(path.into()), PathBuf::from(expected));
+        }
+    }
+
+    #[test]
+    fn worktrees_belong_to_their_main_checkout() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = canonicalize(directory.path()).unwrap();
+        let (main, linked) = (root.join("app"), root.join("linked"));
+        fs::create_dir(&main).unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args(identity)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "start"]);
+        git(&["worktree", "add", "--quiet", linked.to_str().unwrap()]);
+        assert_eq!(main_checkout(&linked), main);
+        assert_eq!(main_checkout(&main), main);
+        assert_eq!(main_checkout(&root), root);
     }
 
     #[test]

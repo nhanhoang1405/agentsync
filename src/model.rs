@@ -40,6 +40,10 @@ pub enum ResourceKind {
     Histories,
     /// `CLAUDE.md` and `AGENTS.md` instruction files.
     Instructions,
+    /// Notes sessions keep about a project.
+    Memory,
+    /// Settings, subagents, commands and similar user configuration.
+    Config,
 }
 
 impl ResourceKind {
@@ -48,6 +52,16 @@ impl ResourceKind {
             Self::Skills => "skills",
             Self::Histories => "histories",
             Self::Instructions => "instructions",
+            Self::Memory => "memory",
+            Self::Config => "config",
+        }
+    }
+
+    /// The visibility a file is stored with. Some kinds are never shared.
+    pub fn visibility(self, requested: Visibility) -> Visibility {
+        match self {
+            Self::Histories | Self::Memory | Self::Config => Visibility::Private,
+            Self::Skills | Self::Instructions => requested,
         }
     }
 }
@@ -66,6 +80,8 @@ impl FromStr for ResourceKind {
             "skills" => Ok(Self::Skills),
             "histories" => Ok(Self::Histories),
             "instructions" => Ok(Self::Instructions),
+            "memory" => Ok(Self::Memory),
+            "config" => Ok(Self::Config),
             _ => bail!("unknown resource kind `{value}`"),
         }
     }
@@ -76,6 +92,8 @@ pub enum ResourceSelection {
     Skills,
     Histories,
     Instructions,
+    Memory,
+    Config,
     #[default]
     All,
 }
@@ -88,6 +106,8 @@ impl ResourceSelection {
                 (Self::Skills, ResourceKind::Skills)
                     | (Self::Histories, ResourceKind::Histories)
                     | (Self::Instructions, ResourceKind::Instructions)
+                    | (Self::Memory, ResourceKind::Memory)
+                    | (Self::Config, ResourceKind::Config)
             )
     }
 
@@ -96,7 +116,21 @@ impl ResourceSelection {
             Self::Skills => Some(ResourceKind::Skills),
             Self::Histories => Some(ResourceKind::Histories),
             Self::Instructions => Some(ResourceKind::Instructions),
+            Self::Memory => Some(ResourceKind::Memory),
+            Self::Config => Some(ResourceKind::Config),
             Self::All => None,
+        }
+    }
+}
+
+impl From<ResourceKind> for ResourceSelection {
+    fn from(kind: ResourceKind) -> Self {
+        match kind {
+            ResourceKind::Skills => Self::Skills,
+            ResourceKind::Histories => Self::Histories,
+            ResourceKind::Instructions => Self::Instructions,
+            ResourceKind::Memory => Self::Memory,
+            ResourceKind::Config => Self::Config,
         }
     }
 }
@@ -176,8 +210,22 @@ pub struct RemoteResource {
     pub visibility: Visibility,
     pub author_email: String,
     pub sync_version: i64,
+    /// Size of the stored content; only pulls set it, also without the content.
+    pub size: u64,
     /// Original filesystem modification time. `None` denotes a legacy row.
     pub modified_at: Option<SystemTime>,
+}
+
+impl RemoteResource {
+    pub fn verify(&self) -> Result<()> {
+        if sha256(&self.content) != self.sha256 {
+            bail!(
+                "downloaded resource {} failed its integrity check",
+                self.path
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Which rows and columns a pull returns.
@@ -311,6 +359,20 @@ pub fn parse_visibility(value: &str) -> Result<Visibility> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_kinds_are_stored_as_private() {
+        let stored = |kind: ResourceKind| kind.visibility(Visibility::Public);
+        for kind in [
+            ResourceKind::Histories,
+            ResourceKind::Memory,
+            ResourceKind::Config,
+        ] {
+            assert_eq!(stored(kind), Visibility::Private);
+            assert_eq!(kind.as_str().parse::<ResourceKind>().unwrap(), kind);
+        }
+        assert_eq!(stored(ResourceKind::Skills), Visibility::Public);
+    }
 
     #[test]
     fn session_ids_cover_transcripts_and_companion_files() {

@@ -4,6 +4,7 @@ mod portable;
 mod postgres;
 mod url;
 mod value;
+mod versions;
 
 use crate::model::{
     LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope, StoredResource,
@@ -17,6 +18,7 @@ use std::{
 };
 pub use url::{normalize_database_url, validate_database_url};
 use value::{Value, next};
+pub use versions::{FileId, FileVersion};
 
 pub struct ListFilter<'a> {
     pub viewer_email: &'a str,
@@ -64,6 +66,10 @@ fn untrusted_certificate(error: &anyhow::Error) -> bool {
 const AGENT: &str = "claude";
 /// The label earlier versions gave to skills and instruction files.
 const LEGACY_AGENT: &str = "codex";
+/// Version of the SQLite, MySQL and libSQL schema. An older app refuses a newer
+/// archive instead of misreading it.
+const SCHEMA_VERSION: i64 = 2;
+const SQLITE_SCHEMA: &str = include_str!("../migrations/sqlite/0001_initial.sql");
 const HISTORY_PROJECTS: &str = include_str!("db/history_projects.sql");
 pub type ProjectRow = (String, String, String, String, i64);
 /// Where a stored file lives: scope, project key and archive path.
@@ -99,7 +105,7 @@ fn pull_query(rows: Rows<'_>) -> String {
         Rows::Full | Rows::File(_) => "content",
     };
     format!(
-        "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR path=?) ORDER BY kind,path"
+        "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version,length(content) FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR path=?) ORDER BY kind,path"
     )
 }
 
@@ -116,6 +122,16 @@ pub struct CodexData {
     /// Number of files per kind.
     pub files: BTreeMap<String, usize>,
     pub bytes: u64,
+}
+
+/// The name a removed file is recorded under. The column is limited, so longer
+/// paths are recorded by their digest.
+pub(crate) fn removal_name(path: &str) -> String {
+    if path.len() <= 200 {
+        path.to_owned()
+    } else {
+        sha256(path.as_bytes())
+    }
 }
 
 fn from_micros(micros: i64) -> Result<SystemTime> {
@@ -205,6 +221,7 @@ impl Database {
         dispatch!(self, migrate)?;
         // The Postgres migration renames in SQL; other keys include the label.
         if !matches!(self.backend, Backend::Postgres(_)) {
+            self.upgrade_schema()?;
             self.rename_legacy_rows()?;
         }
         Ok(())
@@ -228,18 +245,18 @@ impl Database {
         }
         // Not `transaction`: that one ends the operation it belongs to, and a
         // sync still follows the migration.
-        dispatch!(self, begin_sync)?;
+        self.begin()?;
         let renamed = self.rename_rows(select);
-        dispatch!(
-            self,
-            command,
-            if renamed.is_ok() {
-                "COMMIT"
-            } else {
-                "ROLLBACK"
-            }
-        )?;
-        renamed
+        self.end(renamed)
+    }
+    fn begin(&mut self) -> Result<()> {
+        dispatch!(self, begin_sync)
+    }
+    /// Commit a migration, or roll it back when it failed.
+    fn end(&mut self, result: Result<()>) -> Result<()> {
+        let command = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        dispatch!(self, command, command)?;
+        result
     }
     fn rename_rows(&mut self, select: &str) -> Result<()> {
         for mut row in self.query(select, &[LEGACY_AGENT.into()])? {
@@ -350,27 +367,40 @@ impl Database {
     pub fn skills(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
         dispatch!(self, resources, viewer, ResourceKind::Skills)
     }
-    /// Every instruction file visible to `viewer`.
-    pub fn instructions(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
-        let kind = ResourceKind::Instructions;
+    /// Every file of one kind visible to `viewer`.
+    pub fn documents(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
         dispatch!(self, resources, viewer, kind)
     }
-    /// Delete the instruction files of one of `author`'s scopes and record each
+    /// Delete the files of one kind in one of `author`'s scopes and record each
     /// removal. Returns the number of files deleted.
-    pub fn remove_instructions(
+    pub fn remove_documents(
         &mut self,
         author: &str,
+        kind: ResourceKind,
         scope: Scope,
         project_key: &str,
         removed_at: SystemTime,
     ) -> Result<usize> {
-        let kind = ResourceKind::Instructions;
         let rows: Vec<_> = dispatch!(self, resource_paths, author, kind)?
             .into_iter()
             .filter(|(row_scope, key, _)| *row_scope == scope && key == project_key)
             .collect();
         let deleted = dispatch!(self, delete_resources, author, kind, &rows)?;
-        let names: Vec<_> = rows.into_iter().map(|(_, key, path)| (key, path)).collect();
+        for (_, key, path) in &rows {
+            self.record_removal(author, kind, key, &removal_name(path), removed_at)?;
+        }
+        Ok(deleted)
+    }
+    /// Remember that a file left the archive on purpose.
+    pub fn record_removal(
+        &mut self,
+        author: &str,
+        kind: ResourceKind,
+        project_key: &str,
+        name: &str,
+        removed_at: SystemTime,
+    ) -> Result<()> {
+        let names = [(project_key.to_owned(), name.to_owned())];
         dispatch!(
             self,
             record_removals,
@@ -378,8 +408,7 @@ impl Database {
             kind,
             &names,
             micros(removed_at)?
-        )?;
-        Ok(deleted)
+        )
     }
     pub fn list(&mut self, filter: ListFilter<'_>) -> Result<Vec<ResourceSummary>> {
         dispatch!(self, list, filter)
@@ -726,14 +755,20 @@ mod transaction_tests {
             Visibility::Private,
             &agents(&["AGENTS.md", "docs/AGENTS.md"]),
         )?;
-        assert_eq!(db.instructions(&author)?.len(), 3);
+        assert_eq!(db.documents(&author, ResourceKind::Instructions)?.len(), 3);
         assert_eq!(db.skills(&author)?.len(), 1, "kinds stay apart");
         assert_eq!(
-            db.remove_instructions(&author, Scope::Project, "one", removed_at)?,
+            db.remove_documents(
+                &author,
+                ResourceKind::Instructions,
+                Scope::Project,
+                "one",
+                removed_at
+            )?,
             2
         );
         let left: Vec<_> = db
-            .instructions(&author)?
+            .documents(&author, ResourceKind::Instructions)?
             .into_iter()
             .map(|row| (row.scope, row.resource.path))
             .collect();
@@ -790,11 +825,125 @@ mod transaction_tests {
         legacy_label_contract(&std::env::var("AGENTSYNC_TEST_LIBSQL_URL")?)
     }
 
-    /// Rows stored under the old label move to the new one; what only Codex
-    /// used stays until it is removed on request.
+    /// Turn an empty archive into one an earlier version created.
+    fn downgrade(db: &mut Database) -> Result<()> {
+        let current = match &mut db.backend {
+            Backend::Postgres(_) => {
+                for sql in [
+                    "ALTER TABLE agentsync_resources DROP CONSTRAINT agentsync_resources_private_kinds_check",
+                    "ALTER TABLE agentsync_resources DROP CONSTRAINT agentsync_resources_kind_check",
+                    "ALTER TABLE agentsync_resources ADD CONSTRAINT agentsync_resources_kind_check CHECK (kind IN ('tools', 'skills', 'histories', 'instructions'))",
+                ] {
+                    db.execute(sql, &[])?;
+                }
+                return Ok(());
+            }
+            Backend::Portable(portable) if portable.is_mysql() => {
+                include_str!("../migrations/mysql/0001_initial.sql")
+            }
+            _ => SQLITE_SCHEMA,
+        };
+        let earlier = current
+            .replace(",'memory','config'))", "))")
+            .replace("NOT IN ('histories','memory','config')", "<> 'histories'")
+            .replace("CONSTRAINT agentsync_resources_kind_check ", "")
+            .replace("CONSTRAINT agentsync_resources_private_kinds_check ", "");
+        db.execute("DROP TABLE agentsync_resources", &[])?;
+        for sql in earlier.split(';').filter(|sql| !sql.trim().is_empty()) {
+            db.execute(sql, &[])?;
+        }
+        db.execute("UPDATE agentsync_schema SET version=1", &[])?;
+        Ok(())
+    }
+
+    fn document(kind: ResourceKind, path: &str, text: &str) -> LocalResource {
+        LocalResource {
+            kind,
+            path: path.into(),
+            source: "/unused".into(),
+            content: text.into(),
+            modified_at: SystemTime::now(),
+        }
+    }
+
+    /// Older copies are deduplicated, limited and readable; exclusions persist.
+    fn versions_contract(db: &mut Database, author: &str, context: &SyncContext) -> Result<()> {
+        let memory = document(ResourceKind::Memory, "memory/a.md", "note");
+        db.push(author, context, Visibility::Public, &[memory])?;
+        let rows = db.pull(
+            author,
+            author,
+            context,
+            Some(ResourceKind::Memory),
+            Rows::Index,
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].size, rows[0].content.len()), (4, 0));
+        assert_eq!(rows[0].visibility, Visibility::Private);
+
+        let file = |path: &str| FileId {
+            kind: ResourceKind::Memory,
+            scope: Scope::Project,
+            project_key: context.project_key.clone(),
+            path: path.into(),
+        };
+        let a = file("memory/a.md");
+        for number in 0..12 {
+            db.save_version(author, &a, format!("copy {number}").as_bytes())?;
+        }
+        db.save_version(author, &a, b"copy 5")?;
+        db.save_version(
+            author,
+            &file("memory/b.md"),
+            "\u{e9}".repeat(5000).as_bytes(),
+        )?;
+        let saved = db.versions(author, ResourceKind::Memory, Scope::Project, "legacy")?;
+        let of_a: Vec<_> = saved.iter().filter(|version| version.file == a).collect();
+        let previews: Vec<_> = of_a.iter().map(|v| v.preview.as_str()).collect();
+        assert_eq!(previews[..3], ["copy 5", "copy 11", "copy 10"]);
+        assert_eq!(previews.len(), 10);
+        assert_eq!(of_a[0].size, 6);
+        assert_eq!(db.version_content(author, &of_a[1].id)?, b"copy 11");
+        let digest = sha256(b"copy 10");
+        let found = db.version_with_digest(author, &a, &digest)?;
+        assert_eq!(found.as_deref(), Some(b"copy 10".as_slice()));
+        assert_eq!(db.version_with_digest(author, &a, "missing")?, None);
+        let b = saved.iter().find(|version| version.file != a).unwrap();
+        assert_eq!((b.size, b.preview.chars().count()), (10_000, 2000));
+        assert!(db.version_content("other@example.com", &b.id).is_err());
+
+        db.set_project_excluded(author, "legacy", "Legacy", true)?;
+        db.set_project_excluded(author, "legacy", "Legacy", true)?;
+        assert_eq!(
+            db.excluded_projects(author)?,
+            BTreeMap::from([("legacy".to_owned(), "Legacy".to_owned())])
+        );
+        db.set_project_excluded(author, "legacy", "Legacy", false)?;
+        assert!(db.excluded_projects(author)?.is_empty());
+
+        let kind = ResourceKind::Memory;
+        db.record_removal(author, kind, "legacy", "deleted:x", SystemTime::now())?;
+        assert!(
+            db.removals(author)?
+                .iter()
+                .any(|removal| removal.name == "deleted:x")
+        );
+        db.forget_removal(author, kind, "legacy", "deleted:x")?;
+        assert!(
+            !db.removals(author)?
+                .iter()
+                .any(|removal| removal.name == "deleted:x")
+        );
+        Ok(())
+    }
+
+    /// An archive of an earlier version accepts the newer kinds of files. Rows
+    /// stored under the old label move to the new one; what only Codex used
+    /// stays until it is removed on request.
     fn legacy_label_contract(url: &str) -> Result<()> {
         let mut db = Database::connect(url, None)?;
         db.migrate()?;
+        downgrade(&mut db)?;
         let author = db.author_identity()?;
         db.register_user(&author)?;
         let context = |scope, key: &str| SyncContext {
@@ -868,7 +1017,7 @@ mod transaction_tests {
         let mut stored: Vec<_> = db
             .skills(&author)?
             .into_iter()
-            .chain(db.instructions(&author)?)
+            .chain(db.documents(&author, ResourceKind::Instructions)?)
             .filter(|row| row.resource.path.contains("legacy"))
             .map(|row| {
                 let content = String::from_utf8(row.resource.content).unwrap();
@@ -904,6 +1053,8 @@ mod transaction_tests {
         )?;
         assert_eq!(edited.len(), 1);
         assert_eq!(edited[0].content, b"edited");
+
+        versions_contract(&mut db, &author, &project)?;
 
         let data = db.codex_data(&author)?;
         assert_eq!(

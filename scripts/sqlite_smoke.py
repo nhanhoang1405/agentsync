@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -18,7 +19,7 @@ from pty_session import TuiSession
 BINARY = Path(os.environ.get("AGENTSYNC_BINARY", "target/debug/agentsync")).resolve()
 
 
-def main():
+def single_device():
     with tempfile.TemporaryDirectory(prefix="agentsync-sqlite-") as directory:
         home, project, skill, session = fixture(directory)
         archive = Path(directory) / "archive.db"
@@ -83,10 +84,6 @@ def main():
         failed = subprocess.run([BINARY, "sync-all"], env=env, cwd=project, text=True, capture_output=True)
         assert failed.returncode != 0 and "integrity check" in failed.stderr
         assert not (skill / "helper.txt").exists()
-    cross_device()
-    resume_and_expiry()
-    shared_files()
-    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker, prompt history merge, Git-tracked files, archived trash")
 
 
 class Devices:
@@ -111,9 +108,14 @@ class Devices:
     def home(self, device):
         return self.root / device / "claude"
 
-    def run(self, device, *args, check=True):
+    def folder(self, device, directory=None):
+        """Where sessions started in a directory, by default the clone, are stored."""
+        encoded = re.sub("[^a-zA-Z0-9]", "-", str(directory or self.clones[device]))
+        return self.home(device) / "projects" / encoded
+
+    def run(self, device, *args, check=True, cwd=None):
         env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.home(device)), "XDG_CONFIG_HOME": str(self.root / device / "config"), "AGENTSYNC_DATABASE_URL": f"sqlite://{self.archive}"}
-        result = subprocess.run([BINARY, *args], env=env, cwd=self.clones[device], text=True, capture_output=True)
+        result = subprocess.run([BINARY, *args], env=env, cwd=cwd or self.clones[device], text=True, capture_output=True)
         assert not check or result.returncode == 0, result.stderr
         return result.stdout if check else result
 
@@ -352,7 +354,7 @@ def cross_device():
             session.send(b"\x1b[B\x1b[B")
             session.wait_for("# Project rules")
             session.wait_for("File: AGENTS.md")
-            session.send(b"\x1b3")
+            session.send(b"\x1b4")
             session.wait_for("renamed-checkout")
             session.wait_for("2 sessions [private] renamed-checkout")
             session.wait_absent("Remote projects · refreshing", timeout=20)
@@ -392,6 +394,190 @@ def cross_device():
                     except BlockingIOError:
                         assert time.monotonic() < deadline, "Background worker did not stop"
                         time.sleep(0.05)
+
+
+def documents():
+    """Instructions and memory follow whichever device changed them, and nothing is lost."""
+    with tempfile.TemporaryDirectory(prefix="agentsync-documents-") as directory:
+        devices = Devices(directory)
+        one, two = devices.home("one"), devices.home("two")
+        memory = {device: devices.folder(device) / "memory" for device in devices.clones}
+        copies = lambda path: [content.decode() for (content,) in devices.sql(
+            "SELECT content FROM agentsync_file_versions WHERE path=? ORDER BY saved_at DESC", path)]
+
+        # First sync of a device: the archive wins, its own copy is kept, and the index is merged.
+        write(one / "CLAUDE.md", "rules of one\n", age=500)
+        write(two / "CLAUDE.md", "rules of two\n", age=10)
+        write(memory["one"] / "MEMORY.md", "# Memory\n- a\n- b\n", age=500)
+        write(memory["one"] / "a.md", "a", age=500)
+        write(memory["one"] / "b.md", "b", age=500)
+        write(memory["one"] / ".lock", "ignored")
+        write(memory["two"] / "MEMORY.md", "# Memory\n- z\n", age=10)
+        write(memory["two"] / "z.md", "z", age=10)
+        assert "Uploaded: 4" in devices.sync("one")
+        output = devices.sync("two")
+        assert "Old copies kept (F4): 1" in output, output
+        assert (two / "CLAUDE.md").read_text() == "rules of one\n" and copies("CLAUDE.md") == ["rules of two\n"]
+        assert (memory["two"] / "a.md").read_text() == "a"
+        devices.sync("one")
+        index = "# Memory\n- z\n- a\n- b\n"
+        assert (memory["one"] / "MEMORY.md").read_text() == (memory["two"] / "MEMORY.md").read_text() == index
+        assert (memory["one"] / "z.md").read_text() == "z"
+        for device in devices.clones:
+            output = devices.sync(device)
+            assert "Uploaded: 0 | Downloaded: 0" in output and "kept" not in output, output
+        assert {row for row in devices.sql("SELECT DISTINCT visibility FROM agentsync_resources WHERE kind='memory'")} == {("private",)}
+
+        # A change on one side wins even with an older date.
+        write(two / "CLAUDE.md", "changed on two\n", age=9000)
+        assert "Uploaded: 1" in devices.sync("two")
+        assert "Downloaded: 1" in devices.sync("one")
+        assert (one / "CLAUDE.md").read_text() == "changed on two\n"
+        # Changed on both: the newest wins and the other copy is kept.
+        write(one / "CLAUDE.md", "edit on one\n", age=20)
+        write(two / "CLAUDE.md", "edit on two\n", age=5)
+        devices.sync("one")
+        assert "Old copies kept (F4): 1" in devices.sync("two")
+        devices.sync("one")
+        assert (one / "CLAUDE.md").read_text() == (two / "CLAUDE.md").read_text() == "edit on two\n"
+        assert copies("CLAUDE.md")[0] == "edit on one\n"
+
+        # A deleted note disappears everywhere, unless another device edited it meanwhile.
+        (memory["one"] / "a.md").unlink()
+        (memory["one"] / "z.md").unlink()
+        write(memory["one"] / "MEMORY.md", "# Memory\n- b\n")
+        write(memory["two"] / "z.md", "z, edited")
+        write(memory["two"] / "MEMORY.md", "# Memory\n- z\n- a\n- b\n- new\n")
+        assert "Deleted: 2" in devices.sync("one")
+        output = devices.sync("two")
+        assert "Deleted: 1" in output, output
+        assert not (memory["two"] / "a.md").exists() and copies("memory/a.md") == ["a"]
+        devices.sync("one")
+        assert (memory["one"] / "z.md").read_text() == "z, edited"
+        assert (memory["one"] / "MEMORY.md").read_text() == (memory["two"] / "MEMORY.md").read_text() == "# Memory\n- b\n- new\n"
+        assert "Uploaded: 0 | Downloaded: 0" in devices.sync("two")
+
+        # Losing the whole folder is an accident; deleting instructions is not synced either.
+        shutil.rmtree(memory["two"])
+        (two / "CLAUDE.md").unlink()
+        output = devices.sync("two")
+        assert "Downloaded: 4" in output and "Deleted" not in output, output
+        assert sorted(path.name for path in memory["two"].iterdir()) == ["MEMORY.md", "b.md", "z.md"]
+
+        # A worktree shares the memory of its main checkout and gets no folder of its own.
+        clone = devices.clones["one"]
+        devices.git(clone, "commit", "--quiet", "--allow-empty", "-m", "start")
+        worktree = devices.root / "one/code/app-feature"
+        devices.git(clone, "worktree", "add", "--quiet", worktree)
+        write(memory["one"] / "b.md", "b, from a worktree")
+        assert "Uploaded: 1" in devices.run("one", "sync-all", cwd=worktree)
+        assert not devices.folder("one", worktree).exists()
+
+        # A custom memory location is the user's own arrangement.
+        write(two / "settings.json", json.dumps({"autoMemoryDirectory": "/elsewhere"}))
+        devices.sync("two")
+        assert (memory["two"] / "b.md").read_text() == "b"
+
+
+def restore_and_exclude():
+    """F4 brings an old copy back on every device; F9 keeps a project off the archive."""
+    with tempfile.TemporaryDirectory(prefix="agentsync-restore-") as directory:
+        devices = Devices(directory)
+        one, two = devices.home("one"), devices.home("two")
+        session = "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21"
+        line = lambda text, **fields: json.dumps({"type": "user", "sessionId": session, "cwd": str(devices.clones["one"]), "message": {"content": text}, **fields}) + "\n"
+        transcript = {device: devices.folder(device) / f"{session}.jsonl" for device in devices.clones}
+        kept = lambda kind: [content.decode() for (content,) in devices.sql("SELECT content FROM agentsync_file_versions WHERE kind=? ORDER BY saved_at DESC", kind)]
+
+        # A session that only grew needs no old copy. Two different endings keep the losing one.
+        write(transcript["one"], line("start"), age=300)
+        write(one / "CLAUDE.md", "first\n", age=300)
+        for device in ("one", "two"):
+            devices.sync(device)
+        write(transcript["one"], line("start") + line("more"), age=200)
+        for device in ("one", "two"):
+            devices.sync(device)
+        assert kept("histories") == []
+        write(transcript["one"], line("start") + line("more") + line("end on one"), age=100)
+        write(transcript["two"], line("start") + line("more") + line("end on two"), age=50)
+        devices.sync("one")
+        assert "Old copies kept (F4): 1" in devices.sync("two")
+        assert kept("histories") == [line("start") + line("more") + line("end on one")]
+        write(one / "CLAUDE.md", "second\n")
+        devices.sync("one")
+        devices.sync("two")
+
+        env = {"CLAUDE_CONFIG_DIR": str(one), "AGENTSYNC_DATABASE_URL": f"sqlite://{devices.archive}", "AGENTSYNC_CLIPBOARD": "internal"}
+        with TuiSession(BINARY, env=env, cwd=devices.clones["one"], config_dir=devices.root / "one/config") as tui:
+            tui.send(b"\x1b2")
+            tui.wait_for("Global [global]")
+            tui.send(b"\x1bOS")
+            tui.wait_for("Old copies of Global")
+            tui.wait_for("Start of this copy")
+            tui.wait_for("first")
+            tui.send(b"\r")
+            tui.wait_for("Restored CLAUDE.md.", timeout=20)
+            assert (one / "CLAUDE.md").read_text() == "first\n" and kept("instructions")[0] == "second\n"
+            tui.send(b"\x1b4")
+            tui.wait_for("1 session [private] app")
+            tui.wait_absent("refreshing", timeout=20)
+            tui.send(b"\x1bOS")
+            tui.wait_for("Old copies of sessions of app")
+            tui.send(b"\r")
+            tui.wait_for(f"Restored claude/projects/", timeout=20)
+            assert transcript["one"].read_text() == line("start") + line("more") + line("end on one")
+            tui.wait_absent("refreshing", timeout=20)
+            tui.send(b"\x1b[20~")
+            tui.wait_for("1 session [never syncs] app", timeout=20)
+            tui.send(b"\x11")
+            tui.wait_exit()
+        devices.sync("two")
+        assert (two / "CLAUDE.md").read_text() == "first\n"
+        assert "end on two" in transcript["two"].read_text(), "an excluded project must not change on any device"
+
+        # Nothing new of the excluded project leaves either device; other work still syncs.
+        def archived():
+            return devices.sql("SELECT kind,scope,path,content_sha256 FROM agentsync_resources WHERE path<>'claude/history.jsonl' ORDER BY 1,2,3")
+        before = archived()
+        gone = devices.root / "one/code/app-gone"
+        devices.git(devices.clones["one"], "commit", "--quiet", "--allow-empty", "-m", "start")
+        devices.git(devices.clones["one"], "worktree", "add", "--quiet", gone)
+        devices.run("one", "sync-all", cwd=gone)
+        devices.git(devices.clones["one"], "worktree", "remove", gone)
+        other, fresh = "1b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a22", "2b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a23"
+        write(devices.folder("one", gone) / f"{other}.jsonl", line("secret in a removed worktree", sessionId=other, cwd=str(gone)))
+        write(transcript["one"], line("secret"))
+        write(devices.folder("one") / "memory/secret.md", "secret")
+        write(devices.clones["one"] / "CLAUDE.local.md", "secret")
+        write(devices.clones["one"] / ".claude/skills/secret/SKILL.md", "secret")
+        plain = devices.root / "one/plain"
+        plain.mkdir()
+        write(devices.folder("one", plain) / f"{fresh}.jsonl", line("fine", sessionId=fresh, cwd=str(plain)))
+        prompt = lambda text, project: json.dumps({"display": text, "timestamp": 1, "project": str(project)}) + "\n"
+        history = prompt("secret", devices.clones["one"]) + prompt("secret", gone) + prompt("fine", plain)
+        write(one / "history.jsonl", history)
+        for device in ("one", "two", "one"):
+            devices.sync(device)
+        added = [row for row in archived() if row not in before]
+        assert added and all(fresh in path for _, _, path, _ in added), added
+        assert devices.sql("SELECT content FROM agentsync_resources WHERE path='claude/history.jsonl'") == [(prompt("fine", plain).encode(),)]
+        assert (one / "history.jsonl").read_text() == history
+        assert (two / "history.jsonl").read_text() == prompt("fine", plain)
+        assert not any(b"secret" in content for (content,) in devices.sql("SELECT content FROM agentsync_resources UNION ALL SELECT content FROM agentsync_file_versions"))
+        assert "Uploaded: 0 | Downloaded: 0" in devices.sync("one")
+
+        # Lifting the exclusion syncs everything that waited.
+        devices.sql("DELETE FROM agentsync_excluded_projects")
+        devices.sync("one")
+        devices.sync("two")
+        assert (devices.folder("two") / "memory/secret.md").read_text() == "secret"
+        assert (two / "history.jsonl").read_text().count("secret") == 2
+
+
+def main():
+    for part in (single_device, cross_device, resume_and_expiry, shared_files, documents, restore_and_exclude):
+        part()
+    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker, prompt history merge, Git-tracked files, archived trash, instructions, memory, old copies, excluded projects")
 
 
 if __name__ == "__main__":

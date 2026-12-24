@@ -107,7 +107,7 @@ def main():
             s.wait_absent("Replace differing local files", timeout=20)
             s.wait_for("Downloaded: 1", timeout=20)
             assert (skill / "SKILL.md").read_text() == "newer local payload"
-            s.send(b"\x1b3")
+            s.send(b"\x1b4")
             s.wait_for("Remote projects")
             s.wait_absent("Remote projects · refreshing", timeout=20)
             s.click_text("1 session [private] sample-project", within=(60, 1, 60, 33))
