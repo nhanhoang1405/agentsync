@@ -29,7 +29,6 @@ fn contract(url: &str) {
     assert_eq!(
         db.push_with_visibility(
             &author,
-            Archive::Skills,
             &context,
             &[
                 (&resource, Visibility::Public),
@@ -43,7 +42,6 @@ fn contract(url: &str) {
         .pull(
             &author,
             &author,
-            Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
             Rows::Full,
@@ -52,15 +50,8 @@ fn contract(url: &str) {
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].content, resource.content);
     let mut only = |rows| {
-        db.pull(
-            &author,
-            &author,
-            Archive::Skills,
-            &context,
-            Some(ResourceKind::Skills),
-            rows,
-        )
-        .unwrap()
+        db.pull(&author, &author, &context, Some(ResourceKind::Skills), rows)
+            .unwrap()
     };
     let listed = only(Rows::Index);
     assert!(listed[0].content.is_empty());
@@ -72,18 +63,12 @@ fn contract(url: &str) {
     assert!(only(Rows::File("skills/test/missing")).is_empty());
     assert_eq!(pulled[0].modified_at, Some(modified));
     assert_eq!(pulled[0].sync_version, 1);
-    db.push_with_visibility(
-        &author,
-        Archive::Skills,
-        &context,
-        &[(&resource, Visibility::Public)],
-    )
-    .unwrap();
+    db.push_with_visibility(&author, &context, &[(&resource, Visibility::Public)])
+        .unwrap();
     assert_eq!(
         db.pull(
             &author,
             &author,
-            Archive::Skills,
             &context,
             Some(ResourceKind::Skills),
             Rows::Full,
@@ -93,14 +78,7 @@ fn contract(url: &str) {
         2
     );
     let public = db
-        .pull(
-            "other@example.com",
-            &author,
-            Archive::Skills,
-            &context,
-            None,
-            Rows::Full,
-        )
+        .pull("other@example.com", &author, &context, None, Rows::Full)
         .unwrap();
     assert_eq!(public.len(), 1);
     assert_eq!(public[0].kind, ResourceKind::Skills);
@@ -108,7 +86,6 @@ fn contract(url: &str) {
         .pull(
             &author,
             &author,
-            Archive::Skills,
             &context,
             Some(ResourceKind::Histories),
             Rows::Full,
@@ -116,7 +93,7 @@ fn contract(url: &str) {
         .unwrap();
     assert_eq!(histories[0].visibility, Visibility::Private);
     assert_eq!(
-        db.resources("other@example.com", Archive::Skills, ResourceKind::Skills)
+        db.resources("other@example.com", ResourceKind::Skills)
             .unwrap()
             .len(),
         1
@@ -124,7 +101,6 @@ fn contract(url: &str) {
     let listed = db
         .list(ListFilter {
             viewer_email: &author,
-            archive: Archive::Skills,
             scope: Some(Scope::Global),
             kind: Some(ResourceKind::Skills),
             project_key: None,
@@ -154,7 +130,7 @@ fn sqlite_persists_binary_content_versions_timestamps_and_visibility() {
     db.migrate().unwrap();
     assert_eq!(db.author_identity().unwrap(), "sqlite@local");
     assert_eq!(
-        db.resources("sqlite@local", Archive::Skills, ResourceKind::Skills)
+        db.resources("sqlite@local", ResourceKind::Skills)
             .unwrap()
             .len(),
         1
@@ -198,14 +174,13 @@ fn sqlite_rolls_back_a_batch_when_one_resource_is_invalid() {
     assert!(
         db.push_with_visibility(
             "sqlite@local",
-            Archive::Skills,
             &context,
             &[(&good, Visibility::Private), (&bad, Visibility::Private)]
         )
         .is_err()
     );
     assert!(
-        db.resources("sqlite@local", Archive::Skills, ResourceKind::Skills)
+        db.resources("sqlite@local", ResourceKind::Skills)
             .unwrap()
             .is_empty()
     );

@@ -33,7 +33,6 @@ class TuiSession:
                 env={**os.environ, "TERM": "xterm-256color",
                      "AGENTSYNC_BACKGROUND": "off",
                      "CLAUDE_CONFIG_DIR": str(self.config_dir / "claude"),
-                     "CODEX_HOME": str(self.config_dir / "codex"),
                      **(env or {}),
                      "XDG_CONFIG_HOME": str(self.config_dir)},
                 start_new_session=True, cwd=cwd,

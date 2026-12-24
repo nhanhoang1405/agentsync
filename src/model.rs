@@ -11,30 +11,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Namespace of an archive row, stored in the `agent` column.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Archive {
-    Skills,
-    Histories,
-}
-
-impl Archive {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            // Skills keep the namespace they were first archived under so
-            // existing rows and skill versions stay readable.
-            Self::Skills => "codex",
-            Self::Histories => "claude",
-        }
-    }
-}
-
-impl fmt::Display for Archive {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -62,7 +38,7 @@ impl fmt::Display for Scope {
 pub enum ResourceKind {
     Skills,
     Histories,
-    /// `AGENTS.md` instruction files.
+    /// `CLAUDE.md` and `AGENTS.md` instruction files.
     Instructions,
 }
 
@@ -121,15 +97,6 @@ impl ResourceSelection {
             Self::Histories => Some(ResourceKind::Histories),
             Self::Instructions => Some(ResourceKind::Instructions),
             Self::All => None,
-        }
-    }
-
-    /// The archive namespace holding this selection. `AGENTS.md` files share
-    /// the skills namespace, where earlier versions archived them.
-    pub fn archive(self) -> Archive {
-        match self {
-            Self::Histories => Archive::Histories,
-            Self::Skills | Self::Instructions | Self::All => Archive::Skills,
         }
     }
 }

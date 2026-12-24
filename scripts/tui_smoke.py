@@ -13,7 +13,7 @@ BINARY = Path(os.environ.get("AGENTSYNC_BINARY", "target/debug/agentsync")).reso
 def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-tui-") as directory:
         home, project, _, _ = fixture(directory)
-        env = {"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}
+        env = {"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}
         for width, height in [(72, 26), (80, 26), (100, 30), (120, 40), (160, 48)]:
             clipboard_env = {**env, "AGENTSYNC_CLIPBOARD": "terminal"} if width == 72 else env
             with TuiSession(BINARY, env=clipboard_env, width=width, height=height, cwd=project) as s:
@@ -29,7 +29,7 @@ def main():
                 assert "Fixture skill" not in s.screen.text
                 s.click_text("SKILL.md", within=(0, 1, width * 2 // 5, height // 2))
                 s.wait_for("Fixture skill")
-                for label in ["F5 Sync", "F6 Push", "F7 Pull", "F1 Help", "Alt+1 Skills", "Alt+2 AGENTS.md", "Alt+3 History"]:
+                for label in ["F5 Sync", "F6 Push", "F7 Pull", "F1 Help", "Alt+1 Skills", "Alt+2 Instructions", "Alt+3 History"]:
                     assert label in s.screen.text, s.screen.text
                 s.click_text("Fixture skill")  # Focus the reader without changing skills.
                 s.send(b"\x01\x03")  # Select all and copy full document.

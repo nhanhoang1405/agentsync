@@ -3,16 +3,19 @@
 use std::{collections::BTreeSet, fs::File, io::BufReader, path::Path};
 
 use anyhow::{Context, Result};
-use postgres::Client;
+use postgres::{
+    Client, Row,
+    types::{ToSql, Type},
+};
 use rustls::{ClientConfig, RootCertStore};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
-    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, skill_name,
+    LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope, StoredResource,
+    SyncContext, Visibility, parse_kind, parse_visibility, skill_name,
 };
 
-use super::ListFilter;
+use super::{AGENT, ListFilter, value::Value};
 
 const MIGRATION: &str = include_str!("../../migrations/0001_initial.sql");
 const TIMESTAMP_MIGRATION: &str = include_str!("../../migrations/0002_source_modified_at.sql");
@@ -60,6 +63,7 @@ impl PostgresDatabase {
             SKILL_VERSION_MIGRATION,
             include_str!("../../migrations/0005_history_projects.sql"),
             include_str!("../../migrations/0006_removed_resources.sql"),
+            include_str!("../../migrations/0007_one_namespace.sql"),
         ] {
             self.client
                 .batch_execute(migration)
@@ -111,12 +115,11 @@ impl PostgresDatabase {
     pub fn push_with_visibility(
         &mut self,
         author_email: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         self.command("BEGIN")?;
-        let result = self.write_batch(author_email, agent, context, resources);
+        let result = self.write_batch(author_email, context, resources);
         if result.is_ok() {
             self.command("COMMIT")?;
         } else {
@@ -151,13 +154,12 @@ impl PostgresDatabase {
     pub fn resource_paths(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
     ) -> Result<Vec<super::ResourceLocation>> {
         self.client
             .query(
                 "SELECT scope, project_key, path FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind=$3",
-                &[&author, &agent.as_str(), &kind.as_str()],
+                &[&author, &AGENT, &kind.as_str()],
             )?
             .iter()
             .map(|row| Ok((parse_scope(row.get(0))?, row.get(1), row.get(2))))
@@ -171,7 +173,7 @@ impl PostgresDatabase {
                  FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind=$3",
                 &[
                     &author,
-                    &Archive::Histories.as_str(),
+                    &AGENT,
                     &ResourceKind::Histories.as_str(),
                 ],
             )?
@@ -182,7 +184,6 @@ impl PostgresDatabase {
     pub fn delete_resources(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
         rows: &[super::ResourceLocation],
     ) -> Result<usize> {
@@ -194,14 +195,7 @@ impl PostgresDatabase {
             crate::operation::check()?;
             deleted += self.client.execute(
                 &statement,
-                &[
-                    &author,
-                    &agent.as_str(),
-                    &kind.as_str(),
-                    &scope.as_str(),
-                    key,
-                    path,
-                ],
+                &[&author, &AGENT, &kind.as_str(), &scope.as_str(), key, path],
             )?;
         }
         Ok(usize::try_from(deleted)?)
@@ -209,14 +203,13 @@ impl PostgresDatabase {
     pub fn delete_skill_versions(
         &mut self,
         author: &str,
-        agent: Archive,
         scope: Scope,
         key: &str,
         name: &str,
     ) -> Result<()> {
         self.client.execute(
             "DELETE FROM agentsync_skill_versions WHERE author_email=$1 AND agent=$2 AND scope=$3 AND project_key=$4 AND skill_name=$5",
-            &[&author, &agent.as_str(), &scope.as_str(), &key, &name],
+            &[&author, &AGENT, &scope.as_str(), &key, &name],
         )?;
         Ok(())
     }
@@ -258,6 +251,16 @@ impl PostgresDatabase {
             .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
             .collect())
     }
+    pub fn execute(&mut self, sql: &str, values: &[Value]) -> Result<u64> {
+        Ok(self.client.execute(&numbered(sql), &parameters(values))?)
+    }
+    pub fn query(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Vec<Value>>> {
+        self.client
+            .query(&numbered(sql), &parameters(values))?
+            .iter()
+            .map(|row| (0..row.len()).map(|index| value(row, index)).collect())
+            .collect()
+    }
     pub fn command(&mut self, sql: &str) -> Result<()> {
         self.client.batch_execute(sql)?;
         Ok(())
@@ -265,7 +268,6 @@ impl PostgresDatabase {
     pub fn write_batch(
         &mut self,
         author_email: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
@@ -307,7 +309,7 @@ impl PostgresDatabase {
                                   updated_at = now()
                     "#,
                     &[
-                        &agent.as_str(),
+                        &AGENT,
                         &resource.kind.as_str(),
                         &context.scope.as_str(),
                         &context.database_project_key(),
@@ -326,7 +328,7 @@ impl PostgresDatabase {
         for name in skills {
             let rows = transaction.query(
                 "SELECT id,path,visibility FROM agentsync_resources WHERE author_email=$1 AND agent=$2 AND kind='skills' AND scope=$3 AND project_key=$4 ORDER BY path",
-                &[&author_email,&agent.as_str(),&context.scope.as_str(),&context.database_project_key()])?;
+                &[&author_email,&AGENT,&context.scope.as_str(),&context.database_project_key()])?;
             let files = rows
                 .iter()
                 .filter(|row| skill_name(row.get::<_, &str>(1)) == Some(name.as_str()))
@@ -342,10 +344,10 @@ impl PostgresDatabase {
             };
             let version: i64 = transaction.query_one(
                 "SELECT COALESCE(max(version),0)+1 FROM agentsync_skill_versions WHERE author_email=$1 AND agent=$2 AND scope=$3 AND project_key=$4 AND skill_name=$5",
-                &[&author_email,&agent.as_str(),&context.scope.as_str(),&context.database_project_key(),&name])?.get(0);
+                &[&author_email,&AGENT,&context.scope.as_str(),&context.database_project_key(),&name])?.get(0);
             let version_id: i64 = transaction.query_one(
                 "INSERT INTO agentsync_skill_versions(agent,scope,project_key,skill_name,version,visibility,author_email) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
-                &[&agent.as_str(),&context.scope.as_str(),&context.database_project_key(),&name,&version,&visibility,&author_email])?.get(0);
+                &[&AGENT,&context.scope.as_str(),&context.database_project_key(),&name,&version,&visibility,&author_email])?.get(0);
             transaction.execute(
                 "INSERT INTO agentsync_skill_version_files(skill_version_id,path,content,content_sha256,source_modified_at) SELECT $1,path,content,content_sha256,source_modified_at FROM agentsync_resources WHERE id=ANY($2)",
                 &[&version_id,&ids])?;
@@ -361,7 +363,6 @@ impl PostgresDatabase {
         &mut self,
         viewer_email: &str,
         author_email: &str,
-        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
         rows: Rows<'_>,
@@ -387,7 +388,7 @@ impl PostgresDatabase {
                 "#
                 ),
                 &[
-                    &agent.as_str(),
+                    &AGENT,
                     &context.scope.as_str(),
                     &context.database_project_key(),
                     &kind.map(ResourceKind::as_str),
@@ -419,7 +420,6 @@ impl PostgresDatabase {
     pub fn resources(
         &mut self,
         viewer_email: &str,
-        agent: Archive,
         kind: ResourceKind,
     ) -> Result<Vec<StoredResource>> {
         let rows = self
@@ -433,7 +433,7 @@ impl PostgresDatabase {
                   AND (visibility = 'public' OR author_email = $2)
                 ORDER BY author_email, scope, project_key, path
                 "#,
-                &[&agent.as_str(), &viewer_email, &kind.as_str()],
+                &[&AGENT, &viewer_email, &kind.as_str()],
             )
             .with_context(|| format!("could not download remote {kind}"))?;
 
@@ -482,7 +482,7 @@ impl PostgresDatabase {
                 ORDER BY updated_at DESC, author_email, path
                 "#,
                 &[
-                    &filter.archive.as_str(),
+                    &AGENT,
                     &filter.viewer_email,
                     &filter.scope.map(Scope::as_str),
                     &filter.kind.map(ResourceKind::as_str),
@@ -527,6 +527,43 @@ impl PostgresDatabase {
             row.get::<_, &str>(1)
         ))
     }
+}
+
+/// Rewrite `?` placeholders as `$1`, `$2` and so on.
+fn numbered(sql: &str) -> String {
+    let mut parts = sql.split('?');
+    let mut numbered = parts.next().unwrap_or_default().to_owned();
+    for (index, part) in parts.enumerate() {
+        numbered.push_str(&format!("${}{part}", index + 1));
+    }
+    numbered
+}
+
+fn parameters(values: &[Value]) -> Vec<&(dyn ToSql + Sync)> {
+    values
+        .iter()
+        .map(|value| match value {
+            Value::Text(text) => text as &(dyn ToSql + Sync),
+            Value::Int(number) => number,
+            Value::Blob(bytes) => bytes,
+            Value::Null => &None::<String>,
+        })
+        .collect()
+}
+
+fn value(row: &Row, index: usize) -> Result<Value> {
+    let kind = row.columns()[index].type_().clone();
+    Ok(if kind == Type::INT8 {
+        row.get::<_, Option<i64>>(index).map(Value::Int)
+    } else if kind == Type::INT4 {
+        row.get::<_, Option<i32>>(index)
+            .map(|number| Value::Int(number.into()))
+    } else if kind == Type::BYTEA {
+        row.get::<_, Option<Vec<u8>>>(index).map(Value::Blob)
+    } else {
+        row.try_get::<_, Option<String>>(index)?.map(Value::Text)
+    }
+    .unwrap_or(Value::Null))
 }
 
 fn parse_scope(value: &str) -> Result<Scope> {

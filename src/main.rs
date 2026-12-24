@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 
 use agentsync::{autostart, background, config::Config, service, tui};
 use anyhow::{Context, Result, bail};
@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Browse and synchronize Claude Code skills and histories"
+    about = "Browse and synchronize Claude Code skills, instructions and histories"
 )]
 struct Args {
     /// SQL connection URL (or use the saved connection)
@@ -31,6 +31,42 @@ enum Command {
     EnableAutostart,
     /// Stop the worker and no longer start it at login
     DisableAutostart,
+    /// Permanently delete archived data left from Codex support
+    RemoveCodexData {
+        /// Delete without asking
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+const NO_CONNECTION: &str = "a SQL connection URL is required: use --database-url or AGENTSYNC_DATABASE_URL, or connect once in the TUI";
+
+fn remove_codex_data(config: &Config, confirmed: bool) -> Result<()> {
+    let data = service::codex_data(config)?;
+    if data.files.is_empty() {
+        println!("The archive holds no Codex data.");
+        return Ok(());
+    }
+    println!("Your archive holds these files from Codex:");
+    for (kind, count) in &data.files {
+        println!("  {kind}: {count}");
+    }
+    println!("  total size: {:.1} MiB", data.bytes as f64 / 1_048_576.0);
+    if !confirmed {
+        if !std::io::stdin().is_terminal() {
+            bail!("run this in a terminal to confirm, or pass --yes");
+        }
+        print!("This cannot be undone. Type yes to delete them: ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            println!("Nothing was deleted.");
+            return Ok(());
+        }
+    }
+    println!("Deleted {} files.", service::remove_codex_data(config)?);
+    Ok(())
 }
 
 fn run() -> Result<()> {
@@ -43,7 +79,7 @@ fn run() -> Result<()> {
     };
     match args.command {
         Some(Command::SyncAll) => {
-            let config = config()?.context("a SQL connection URL is required: use --database-url or AGENTSYNC_DATABASE_URL, or connect once in the TUI")?;
+            let config = config()?.context(NO_CONNECTION)?;
             let result = service::sync_all(&config)?;
             println!("{}", tui::summary(&result));
             Ok(())
@@ -81,6 +117,9 @@ fn run() -> Result<()> {
                 }
             );
             Ok(())
+        }
+        Some(Command::RemoveCodexData { yes }) => {
+            remove_codex_data(&config()?.context(NO_CONNECTION)?, yes)
         }
         None => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {

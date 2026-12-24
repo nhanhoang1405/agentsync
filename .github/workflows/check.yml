@@ -66,7 +66,9 @@ jobs:
       - name: Verify database storage contract
         env:
           AGENTSYNC_TEST_MYSQL_URL: mysql://agentsync:agentsync-test-only@127.0.0.1:33306/agentsync_test?ssl-mode=DISABLED
-        run: cargo +stable test --locked mysql_contract -- --ignored
+        run: |
+          cargo +stable test --locked mysql_contract -- --ignored
+          cargo +stable test --locked mysql_legacy_label_contract -- --ignored
 
   libsql-storage:
     runs-on: ubuntu-latest
@@ -81,7 +83,9 @@ jobs:
       - name: Verify remote libSQL storage contract
         env:
           AGENTSYNC_TEST_LIBSQL_URL: http://127.0.0.1:33307
-        run: cargo +stable test --locked libsql_storage_contract -- --ignored
+        run: |
+          cargo +stable test --locked libsql_storage_contract -- --ignored
+          cargo +stable test --locked libsql_legacy_label_contract -- --ignored
 
   postgres-storage:
     runs-on: ubuntu-latest
@@ -107,4 +111,6 @@ jobs:
       - name: Verify legacy archives and partial snapshots
         env:
           AGENTSYNC_TEST_DATABASE_URL: postgres://agentsync:agentsync-test-only@127.0.0.1:33309/agentsync_test
-        run: python3 scripts/postgres_version_smoke.py
+        run: |
+          python3 scripts/postgres_version_smoke.py
+          cargo +stable test --locked postgres_legacy_label_contract -- --ignored

@@ -16,7 +16,7 @@ def main():
         root = Path(directory)
         home, project, skill, _ = fixture(root)
         status = root / "config/agentsync/sync-status.json"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(root / "codex"), "XDG_CONFIG_HOME": str(root / "config"),
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(root / "config"),
                "AGENTSYNC_DATABASE_URL": f"sqlite://{root / 'archive.db'}"}
 
         def command(name):

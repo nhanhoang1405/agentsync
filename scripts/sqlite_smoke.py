@@ -23,7 +23,7 @@ def main():
         home, project, skill, session = fixture(directory)
         archive = Path(directory) / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -47,7 +47,7 @@ def main():
         sync()
         assert session.is_file()
         # A relative URL saved by the TUI must still target the same archive in another cwd.
-        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal"}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")
@@ -112,8 +112,7 @@ class Devices:
         return self.root / device / "claude"
 
     def run(self, device, *args, check=True):
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.home(device)), "CODEX_HOME": str(self.root / device / "codex"),
-               "XDG_CONFIG_HOME": str(self.root / device / "config"), "AGENTSYNC_DATABASE_URL": f"sqlite://{self.archive}"}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.home(device)), "XDG_CONFIG_HOME": str(self.root / device / "config"), "AGENTSYNC_DATABASE_URL": f"sqlite://{self.archive}"}
         result = subprocess.run([BINARY, *args], env=env, cwd=self.clones[device], text=True, capture_output=True)
         assert not check or result.returncode == 0, result.stderr
         return result.stdout if check else result
@@ -172,6 +171,13 @@ def shared_files():
         assert devices.sql("SELECT path FROM agentsync_resources WHERE kind='skills'") == [("skills/kept/SKILL.md",)]
         assert not (two / "skills/.trash").exists() and (two / "skills/kept/SKILL.md").is_file()
 
+        # Codex data left by an earlier version goes only on request.
+        devices.sql(f"INSERT INTO agentsync_resources(resource_key,path,{columns}) SELECT 'codex','codex/sessions/a.jsonl','codex','histories',scope,project_key,content,content_sha256,visibility,author_email,source_modified_at,created_at,updated_at FROM agentsync_resources WHERE path='skills/kept/SKILL.md'")
+        refused = devices.run("two", "remove-codex-data", check=False)
+        assert refused.returncode != 0 and "histories: 1" in refused.stdout and "--yes" in refused.stderr, refused
+        assert "Deleted 1 files" in devices.run("two", "remove-codex-data", "--yes")
+        assert "no Codex data" in devices.run("two", "remove-codex-data")
+
         # The outcome of the last sync is kept for the worker and the status bar.
         status = json.loads((devices.root / "two/config/agentsync/sync-status.json").read_text())
         assert abs(status["synced_at"] - time.time()) < 60 and status["error"] is None, status
@@ -192,8 +198,7 @@ def resume_and_expiry():
             return path
 
         def sync(device, cwd):
-            env = {**base, "CLAUDE_CONFIG_DIR": str(root / device / "claude"), "CODEX_HOME": str(root / device / "codex"),
-                   "XDG_CONFIG_HOME": str(root / device / "config")}
+            env = {**base, "CLAUDE_CONFIG_DIR": str(root / device / "claude"), "XDG_CONFIG_HOME": str(root / device / "config")}
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=cwd, text=True)
 
         def write(device, folder, session, cwd, age_days=0):
@@ -274,22 +279,20 @@ def cross_device():
                                      {"type": "text", "text": "Claude fixture answer"}]}},
         ]
         claude_session.write_text("".join(json.dumps(row) + "\n" for row in messages))
-        codex = source / "codex"
-        agents = {codex / "AGENTS.md": "# Global rules\n", project / "AGENTS.md": "# Project rules\n",
+        agents = {claude / "CLAUDE.md": "# Global rules\n", project / "AGENTS.md": "# Project rules\n",
                   project / "docs/AGENTS.md": "# Docs rules\n", project / "node_modules/pkg/AGENTS.md": "ignored\n"}
         for path, text in agents.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         archive = root / "archive.db"
         url = f"sqlite://{archive}"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(codex),
-               "XDG_CONFIG_HOME": str(source / "config"), "AGENTSYNC_DATABASE_URL": url}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(claude), "XDG_CONFIG_HOME": str(source / "config"), "AGENTSYNC_DATABASE_URL": url}
 
         def command(*args, cwd=project, command_env=env):
             return subprocess.check_output([BINARY, *args], env=command_env, cwd=cwd, text=True)
 
         # 3 global and 2 project skill files; 4 transcript files in each of the global and project
-        # scopes; the global AGENTS.md and 2 project AGENTS.md files.
+        # scopes; the global CLAUDE.md and 2 project AGENTS.md files.
         assert "Uploaded: 16" in command("sync-all")
         assert "Uploaded: 0 | Downloaded: 0" in command("sync-all")
         scoped_skill.write_text("# Edited in Claude")
@@ -304,8 +307,8 @@ def cross_device():
                 assert histories.count((f"claude/projects/original-checkout/{relative}", "private")) == 2
             assert not any("memory" in path for path, _ in histories)
             instructions = db.execute("SELECT agent, scope, path, visibility FROM agentsync_resources WHERE kind='instructions' ORDER BY scope, path").fetchall()
-            assert instructions == [("codex", "global", "AGENTS.md", "private"), ("codex", "project", "AGENTS.md", "private"),
-                                    ("codex", "project", "docs/AGENTS.md", "private")], instructions
+            assert instructions == [("claude", "global", "CLAUDE.md", "private"), ("claude", "project", "AGENTS.md", "private"),
+                                    ("claude", "project", "docs/AGENTS.md", "private")], instructions
             assert db.execute("SELECT path FROM agentsync_resources WHERE path LIKE '%/scoped/SKILL.md'").fetchall() == [
                 (".claude/skills/scoped/SKILL.md",),
             ]
@@ -320,9 +323,7 @@ def cross_device():
         (checkout / ".git/config").write_text(git_config)
         dest_claude = destination / "claude"
         dest_claude.mkdir()
-        dest_codex = destination / "codex"
-        dest_env = {**env, "CLAUDE_CONFIG_DIR": str(dest_claude), "CODEX_HOME": str(dest_codex),
-                    "AGENTSYNC_BACKGROUND": "on", "AGENTSYNC_CLIPBOARD": "internal"}
+        dest_env = {**env, "CLAUDE_CONFIG_DIR": str(dest_claude), "AGENTSYNC_BACKGROUND": "on", "AGENTSYNC_CLIPBOARD": "internal"}
 
         with TuiSession(BINARY, env=dest_env, cwd=checkout) as session:
             worker_env = {**dest_env, "XDG_CONFIG_HOME": str(session.config_dir)}
@@ -338,13 +339,13 @@ def cross_device():
             assert not (dest_claude / "projects/original-checkout").exists()
             assert (checkout / ".claude/skills/scoped/SKILL.md").read_text() == "# Edited in Claude"
             assert (dest_claude / "skills/claude-skill/SKILL.md").read_text() == "# Claude skill"
-            assert (dest_codex / "AGENTS.md").read_text() == "# Global rules\n"
+            assert (dest_claude / "CLAUDE.md").read_text() == "# Global rules\n"
             assert (checkout / "AGENTS.md").read_text() == "# Project rules\n"
             assert (checkout / "docs/AGENTS.md").read_text() == "# Docs rules\n"
             assert not (checkout / "node_modules").exists()
-            # Alt+2 lists the AGENTS.md files; their content opens in the reader.
+            # Alt+2 lists the instruction files; their content opens in the reader.
             session.send(b"\x1b2")
-            session.wait_for("Local AGENTS.md")
+            session.wait_for("Local instructions")
             session.wait_for("Global [global] sqlite@local (private")
             session.click_text("renamed-checkout [project]", within=(0, 1, 48, 17))
             session.wait_for("docs/")

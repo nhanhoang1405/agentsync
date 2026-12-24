@@ -14,7 +14,7 @@ URL = os.environ["AGENTSYNC_TEST_LIBSQL_URL"]
 def main():
     with tempfile.TemporaryDirectory(prefix="agentsync-sql-server-") as directory:
         home, project, skill, session = fixture(directory)
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(home), "XDG_CONFIG_HOME": str(Path(directory) / "config"), "AGENTSYNC_DATABASE_URL": URL}
 
         def sync():
             return subprocess.check_output([BINARY, "sync-all"], env=env, cwd=project, text=True)
@@ -26,7 +26,7 @@ def main():
         assert "Downloaded: 2" in sync()
         assert (skill / "helper.txt").read_text() == "helper payload\n"
         assert session.is_file()
-        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "CODEX_HOME": str(home.parent / "codex"), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal", "TURSO_AUTH_TOKEN": os.environ.get("TURSO_AUTH_TOKEN", "")}, cwd=project) as s:
+        with TuiSession(BINARY, env={"CLAUDE_CONFIG_DIR": str(home), "AGENTSYNC_DATABASE_URL": "", "AGENTSYNC_CLIPBOARD": "internal", "TURSO_AUTH_TOKEN": os.environ.get("TURSO_AUTH_TOKEN", "")}, cwd=project) as s:
             s.wait_for("sample [global]")
             s.send(b"\x13")
             s.wait_for("SQL connection URL")

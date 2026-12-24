@@ -1,4 +1,4 @@
-//! Claude Code and `AGENTS.md` filesystem conventions, kept apart from the sync engine.
+//! Filesystem conventions, kept apart from the sync engine.
 
 mod claude;
 mod files;
@@ -12,6 +12,7 @@ pub use claude::ClaudeAdapter;
 pub(crate) use claude::{is_managed_skill_path, is_session_id, project_directory_name};
 pub(crate) use files::{reject_symlink_ancestors, session_cwd, slash_path as archive_path};
 pub use instructions::InstructionsAdapter;
+pub(crate) use instructions::PATHSPECS as INSTRUCTION_PATHSPECS;
 
 #[derive(Debug, Default)]
 pub struct Discovery {

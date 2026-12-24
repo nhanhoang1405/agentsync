@@ -20,7 +20,7 @@ impl App {
             Constraint::Length(3),
         ])
         .split(frame.area());
-        let labels = [" Alt+1 Skills", " Alt+2 AGENTS.md", " Alt+3 History"];
+        let labels = [" Alt+1 Skills", " Alt+2 Instructions", " Alt+3 History"];
         let mut widths = labels
             .iter()
             .map(|label| Constraint::Length(label.len() as u16 + 3))
@@ -67,8 +67,8 @@ impl App {
             let mut title = [
                 "Local skills",
                 "Remote skills",
-                "Local AGENTS.md",
-                "Remote AGENTS.md",
+                "Local instructions",
+                "Remote instructions",
                 "Local projects",
                 "Remote projects",
             ][pane]
@@ -224,7 +224,7 @@ impl App {
                         skill.files.len()
                     ),
                     Action::RemoveInstructions(set) => format!(
-                        "Remove the AGENTS.md files of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        "Remove the instruction files of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
                         set.name,
                         set.scope,
                         set.files.len()
@@ -240,14 +240,14 @@ impl App {
             }
             Some(Dialog::Overwrite(request)) => {
                 let target = request.skill_name.as_deref().map_or_else(
-                    || "these AGENTS.md files".to_owned(),
+                    || "these instruction files".to_owned(),
                     |name| format!("skill {name}"),
                 );
                 frame.render_widget(Paragraph::new(format!("Replace differing local files for {target}?\nEnter pulls them. Esc keeps the local files.")).wrap(Wrap { trim: false }), rows[0]);
                 ("", false, "Overwrite")
             }
             _ => (
-                "Alt+1 Skills | Alt+2 AGENTS.md | Alt+3 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
+                "Alt+1 Skills | Alt+2 Instructions | Alt+3 History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nHistory F8: toggle selected project visibility\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
                 false,
                 "Close",
             ),

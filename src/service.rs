@@ -13,9 +13,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ClaudeAdapter, InstructionsAdapter, WriteOutcome, is_managed_skill_path},
+    agent::{
+        ClaudeAdapter, INSTRUCTION_PATHSPECS, InstructionsAdapter, WriteOutcome,
+        is_managed_skill_path,
+    },
     config::{Config, config_path, open_lock},
-    db::{Database, ListFilter},
+    db::{CodexData, Database, ListFilter},
     history::{
         ChatSession, SessionSummary, clear_session_cache, discover_sessions, read_session,
         validated_session_path,
@@ -58,7 +61,7 @@ pub struct SkillFileView {
     pub content: String,
 }
 
-/// The `AGENTS.md` files of one scope: the global file or one project's files.
+/// The instruction files of one scope: the global file or one project's files.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstructionSetView {
@@ -147,9 +150,10 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Result<Self> {
+        let claude = ClaudeAdapter::new()?;
         Ok(Self {
-            claude: ClaudeAdapter::new()?,
-            instructions: InstructionsAdapter::new()?,
+            instructions: InstructionsAdapter::new(claude.home().to_owned()),
+            claude,
             tracked: RefCell::default(),
         })
     }
@@ -164,7 +168,9 @@ impl Workspace {
             .borrow_mut()
             .entry(context.project_root.clone())
             .or_insert_with_key(|root| {
-                project::tracked_files(root, &[":(glob)**/AGENTS.md", ".claude/skills"])
+                let mut pathspecs = INSTRUCTION_PATHSPECS.to_vec();
+                pathspecs.push(".claude/skills");
+                project::tracked_files(root, &pathspecs)
             })
             .contains(path)
     }
@@ -534,7 +540,7 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
     Ok(skills.into_values().collect())
 }
 
-/// Local `AGENTS.md` files: the global file, then each known project's files.
+/// Local instruction files: the global file, then each known project's files.
 pub fn list_instructions() -> Result<Vec<InstructionSetView>> {
     let workspace = Workspace::new()?;
     let mut sets = Vec::new();
@@ -575,7 +581,7 @@ pub fn list_instructions() -> Result<Vec<InstructionSetView>> {
     Ok(sets)
 }
 
-/// Archived `AGENTS.md` files grouped by author and scope. Projects are named
+/// Archived instruction files grouped by author and scope. Projects are named
 /// after a local checkout or the name recorded with their sessions.
 pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetView>> {
     let workspace = Workspace::new()?;
@@ -637,7 +643,7 @@ pub fn list_remote_instructions(config: &Config) -> Result<Vec<InstructionSetVie
         .collect())
 }
 
-/// Remove the user's archived `AGENTS.md` files for one scope. Local files
+/// Remove the user's archived instruction files for one scope. Local files
 /// stay; sync skips them until they are edited after the removal.
 pub fn remove_remote_instructions(config: &Config, set: &InstructionSetView) -> Result<usize> {
     let _lock = sync_lock()?;
@@ -653,6 +659,19 @@ pub fn remove_remote_instructions(config: &Config, set: &InstructionSetView) -> 
             SystemTime::now(),
         )
     })
+}
+
+/// What the archive still holds from the time AgentSync also synced Codex.
+pub fn codex_data(config: &Config) -> Result<CodexData> {
+    let (config, mut database) = connected_database(config)?;
+    database.codex_data(&config.email)
+}
+
+/// Permanently delete it. Returns the number of files deleted.
+pub fn remove_codex_data(config: &Config) -> Result<u64> {
+    let _lock = sync_lock()?;
+    let (config, mut database) = connected_database(config)?;
+    database.remove_codex_data(&config.email)
 }
 
 fn instruction_set_name(context: &SyncContext) -> String {
@@ -721,7 +740,6 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
     let (config, mut database) = connected_database(config)?;
     database.transaction(|database| {
         let mut result = SyncResult::default();
-        let archive = selection.archive();
         let mut local = workspace.discover(&context, selection)?;
         filter_local_skill(&mut local, request.skill_name.as_deref())?;
         let mut local = latest_local(local);
@@ -729,7 +747,6 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
             latest_remote(database.pull(
                 &config.email,
                 &config.email,
-                archive,
                 &context,
                 selection.exact(),
                 Rows::Index,
@@ -747,8 +764,7 @@ pub fn push(config: &Config, request: PushRequest) -> Result<SyncResult> {
                 (&*resource, visibility)
             })
             .collect::<Vec<_>>();
-        result.uploaded +=
-            database.push_with_visibility(&config.email, archive, &context, &uploads)?;
+        result.uploaded += database.push_with_visibility(&config.email, &context, &uploads)?;
         result.resources = list_for_context(database, &config, &context, selection)?;
         Ok(result)
     })
@@ -771,7 +787,6 @@ pub fn pull(config: &Config, request: PullRequest) -> Result<SyncResult> {
         let mut remote = database.pull(
             &config.email,
             author,
-            selection.archive(),
             &context,
             selection.exact(),
             Rows::Full,
@@ -894,13 +909,11 @@ fn sync_context(
     context: &SyncContext,
     selection: ResourceSelection,
 ) -> Result<SyncResult> {
-    let archive = selection.archive();
     let mut result = SyncResult::default();
     let mut local = latest_local(workspace.discover(context, selection)?);
     let mut listed = database.pull(
         &config.email,
         &config.email,
-        archive,
         context,
         selection.exact(),
         Rows::Index,
@@ -911,7 +924,7 @@ fn sync_context(
             .extract_if(.., |row| is_managed_skill_path(&row.path))
             .map(|row| (context.scope, String::new(), row.path))
             .collect();
-        database.delete_files(&config.email, archive, ResourceKind::Skills, &managed)?;
+        database.delete_files(&config.email, ResourceKind::Skills, &managed)?;
     }
     let mut remote = latest_remote(listed);
     skip_removed(
@@ -949,14 +962,14 @@ fn sync_context(
             uploads.push((&*resource, visibility));
         }
     }
-    result.uploaded += database.push_with_visibility(&config.email, archive, context, &uploads)?;
+    result.uploaded += database.push_with_visibility(&config.email, context, &uploads)?;
     for (key, resource) in &remote {
         let direction = history_direction(local.get(key), Some(resource));
         match direction {
             HistoryDirection::Upload => {}
             HistoryDirection::Unchanged => result.unchanged += 1,
             HistoryDirection::Download => {
-                let resource = database.fetch(&config.email, archive, context, resource)?;
+                let resource = database.fetch(&config.email, context, resource)?;
                 verify_remote(&resource)?;
                 workspace.write(context, &resource, &mut result)?;
             }
@@ -1005,8 +1018,7 @@ fn merge_prompt_history(
     if mine.sha256() == theirs.sha256 {
         return Ok(());
     }
-    let archive = ResourceSelection::Histories.archive();
-    let theirs = database.fetch(&config.email, archive, context, theirs)?;
+    let theirs = database.fetch(&config.email, context, theirs)?;
     verify_remote(&theirs)?;
     // Read the file again: open sessions keep appending to it.
     let current = fs::read(&mine.source)
@@ -1034,7 +1046,6 @@ fn merge_prompt_history(
         };
         result.uploaded += database.push_with_visibility(
             &config.email,
-            archive,
             context,
             &[(&resource, Visibility::Private)],
         )?;
@@ -1046,7 +1057,7 @@ fn merge_prompt_history(
 
 type ResourceMap<T> = BTreeMap<(&'static str, String), T>;
 
-/// The removal a local file falls under: its skill, Claude session or `AGENTS.md` file.
+/// The removal a local file falls under: its skill, session or instruction file.
 fn removal_group(
     resource_kind: ResourceKind,
     path: &str,
@@ -1266,8 +1277,6 @@ fn visible_skill_file(path: &str) -> bool {
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     ![
-        "openai.yaml",
-        "openai.yml",
         "metadata.yaml",
         "metadata.yml",
         "metadata.json",
@@ -1430,7 +1439,6 @@ fn list_for_context(
 ) -> Result<Vec<ResourceSummary>> {
     database.list(ListFilter {
         viewer_email: &config.email,
-        archive: selection.archive(),
         scope: Some(context.scope),
         kind: selection.exact(),
         project_key: (context.scope == Scope::Project).then_some(context.database_project_key()),

@@ -23,7 +23,7 @@ use crate::{
     service::{self, InstructionSetView, PullRequest, PushRequest, RemoteSkillView, SkillView},
 };
 
-/// Browser panes: local and remote skills, `AGENTS.md` files, then histories.
+/// Browser panes: local and remote skills, instructions, then histories.
 const PANES: usize = 6;
 /// First pane of the History tab, which has no file reader.
 const HISTORY: usize = 4;
@@ -32,7 +32,7 @@ const HISTORY: usize = 4;
 enum Item {
     Local(SkillView),
     Remote(RemoteSkillView),
-    /// Local `AGENTS.md` files when `author_email` is `None`, else archived ones.
+    /// Local instruction files when `author_email` is `None`, else archived ones.
     Instructions(InstructionSetView),
     Project(service::HistoryProject),
 }
@@ -89,7 +89,9 @@ impl Item {
             Self::Instructions(set) => {
                 let location = match (&set.author_email, set.scope) {
                     (Some(author), _) => format!("Author: {author} | v{}", set.sync_version),
-                    (None, Scope::Global) => "~/.codex/AGENTS.md ($CODEX_HOME)".into(),
+                    (None, Scope::Global) => {
+                        "CLAUDE.md in the Claude configuration directory".into()
+                    }
                     (None, Scope::Project) => set.project_path.clone().unwrap_or_default(),
                 };
                 let actions = if set.author_email.is_some() {
@@ -98,7 +100,7 @@ impl Item {
                     "F6: push these files"
                 };
                 format!(
-                    "{} [{}]\n{location}\n{} AGENTS.md {}\n\nEnter or Right: expand\nSelect a file to read it.\n{actions}",
+                    "{} [{}]\n{location}\n{} {}\n\nEnter or Right: expand\nSelect a file to read it.\n{actions}",
                     set.name,
                     set.scope,
                     set.files.len(),
@@ -424,7 +426,7 @@ impl App {
                 }
                 Action::RemoveInstructions(set) => {
                     let files = service::remove_remote_instructions(connected()?, &set)?;
-                    Ok(Update::Done(format!("Removed {files} AGENTS.md files of {} from the archive. Local files are kept.", set.name), None))
+                    Ok(Update::Done(format!("Removed {files} instruction files of {} from the archive. Local files are kept.", set.name), None))
                 }
                 Action::RemoveProject(project) => {
                     let sessions = service::remove_remote_project(connected()?, &project)?;
@@ -522,8 +524,8 @@ impl App {
     fn preview(&mut self) {
         let text = self.selected_row().map_or_else(
             || match self.tab {
-                2 => "No AGENTS.md files found.\nGlobal: ~/.codex/AGENTS.md ($CODEX_HOME).\nProjects: AGENTS.md at the root or in subfolders of projects used with Claude Code.\nF3 refreshes.".into(),
-                3 => "No archived AGENTS.md files. F5 syncs local ones; F3 refreshes.".into(),
+                2 => "No instruction files found.\nGlobal: ~/.claude/CLAUDE.md.\nProjects: CLAUDE.md, CLAUDE.local.md and AGENTS.md files that Git does not track.\nF3 refreshes.".into(),
+                3 => "No archived instruction files. F5 syncs local ones; F3 refreshes.".into(),
                 _ => "No items. F3 refreshes; / filters by name, author or file path.".into(),
             },
             |row| match row.node {
@@ -750,7 +752,7 @@ impl App {
                 if email.is_some_and(|email| {
                     !email.is_empty() && set.author_email.as_deref() != Some(email)
                 }) {
-                    self.status = "Only the author can remove these AGENTS.md files.".into();
+                    self.status = "Only the author can remove these files.".into();
                     return;
                 }
                 Action::RemoveInstructions(set.clone())
@@ -763,7 +765,7 @@ impl App {
                 Action::RemoveProject(project.clone())
             }
             _ => {
-                self.status = "Select a remote skill, AGENTS.md set or project to remove.".into();
+                self.status = "Select a remote skill, instruction set or project to remove.".into();
                 return;
             }
         };
@@ -1212,7 +1214,7 @@ mod tests {
                 "F1 Help",
                 "F2 Config",
                 "Alt+1 Skills",
-                "Alt+2 AGENTS.md",
+                "Alt+2 Instructions",
                 "Alt+3 History",
                 "^Q Quit",
             ] {
@@ -1581,12 +1583,16 @@ mod tree_tests {
         }
     }
     #[test]
-    fn agents_tab_sits_between_skills_and_history() {
+    fn instructions_tab_sits_between_skills_and_history() {
         let mut app = App::empty(None);
         app.key(KeyEvent::new(K::Char('2'), M::ALT));
         assert_eq!(app.tab, 2);
         let text = super::tests::render_for_tree(&mut app, 72, 26);
-        for label in ["Local AGENTS.md", "Remote AGENTS.md", "No AGENTS.md files"] {
+        for label in [
+            "Local instructions",
+            "Remote instructions",
+            "No instruction files",
+        ] {
             assert!(text.contains(label), "{label}\n{text}");
         }
         app.key(KeyEvent::new(K::Char('3'), M::ALT));
@@ -1606,7 +1612,7 @@ mod tree_tests {
         assert_eq!(app.tab, 0);
     }
     #[test]
-    fn agents_files_open_in_the_reader_and_push_pull_or_remove_their_scope() {
+    fn instruction_files_open_in_the_reader_and_push_pull_or_remove_their_scope() {
         let mut app = App::empty(None);
         app.switch(2);
         app.browsers[2].replace(vec![Item::Instructions(instructions(None))]);
@@ -1670,7 +1676,10 @@ mod tree_tests {
             Some(Dialog::Remove(Action::RemoveInstructions(_)))
         ));
         let text = super::tests::render_for_tree(&mut app, 100, 30);
-        assert!(text.contains("Remove the AGENTS.md files of app"), "{text}");
+        assert!(
+            text.contains("Remove the instruction files of app"),
+            "{text}"
+        );
     }
     #[test]
     fn skill_tree_opens_individual_files_and_navigates_parents() {

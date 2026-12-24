@@ -1,16 +1,20 @@
 //! SQLite and MySQL/MariaDB storage with a common, parameterized query contract.
 //! Timestamps use signed UTC microseconds to avoid driver-specific conversions.
 use super::{
-    ListFilter,
+    AGENT, ListFilter,
     url::{portable_url, sqlite_options},
+    value::Value,
 };
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
-    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, sha256,
-    validate_relative_path,
+    LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope, StoredResource,
+    SyncContext, Visibility, parse_kind, parse_visibility, validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
-use sqlx::{AnyConnection, Connection, Row, any::AnyRow};
+use sqlx::{
+    AnyConnection, Connection, Row, ValueRef,
+    any::{AnyArguments, AnyRow, AnyTypeInfoKind},
+    query::Query,
+};
 use std::{
     fs::OpenOptions,
     path::Path,
@@ -142,12 +146,11 @@ impl PortableDatabase {
     pub fn push_with_visibility(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         self.command("BEGIN")?;
-        let result = self.write_batch(author, agent, context, resources);
+        let result = self.write_batch(author, context, resources);
         if result.is_ok() {
             self.command("COMMIT")?;
         } else {
@@ -216,13 +219,12 @@ impl PortableDatabase {
     pub fn resource_paths(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
     ) -> Result<Vec<super::ResourceLocation>> {
         self.runtime.block_on(async {
             sqlx::query("SELECT scope,project_key,path FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?")
                 .bind(author)
-                .bind(agent.as_str())
+                .bind(AGENT)
                 .bind(kind.as_str())
                 .fetch_all(&mut self.connection)
                 .await?
@@ -235,7 +237,7 @@ impl PortableDatabase {
         self.runtime.block_on(async {
             sqlx::query("SELECT scope,project_key,path,COALESCE(source_modified_at,updated_at) FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?")
                 .bind(author)
-                .bind(Archive::Histories.as_str())
+                .bind(AGENT)
                 .bind(ResourceKind::Histories.as_str())
                 .fetch_all(&mut self.connection)
                 .await?
@@ -254,7 +256,6 @@ impl PortableDatabase {
     pub fn delete_resources(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
         rows: &[super::ResourceLocation],
     ) -> Result<usize> {
@@ -264,7 +265,7 @@ impl PortableDatabase {
                 crate::operation::check()?;
                 deleted += sqlx::query("DELETE FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=? AND scope=? AND project_key=? AND path=?")
                     .bind(author)
-                    .bind(agent.as_str())
+                    .bind(AGENT)
                     .bind(kind.as_str())
                     .bind(row_scope.as_str())
                     .bind(key)
@@ -279,7 +280,6 @@ impl PortableDatabase {
     pub fn delete_skill_versions(
         &mut self,
         _author: &str,
-        _agent: Archive,
         _scope: Scope,
         _key: &str,
         _name: &str,
@@ -338,6 +338,19 @@ impl PortableDatabase {
                 .collect()
         })
     }
+    pub fn execute(&mut self, sql: &str, values: &[Value]) -> Result<u64> {
+        let result = self
+            .runtime
+            .block_on(bound(sql, values).execute(&mut self.connection))?;
+        Ok(result.rows_affected())
+    }
+    pub fn query(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Vec<Value>>> {
+        self.runtime
+            .block_on(bound(sql, values).fetch_all(&mut self.connection))?
+            .iter()
+            .map(|row| (0..row.len()).map(|index| value(row, index)).collect())
+            .collect()
+    }
     pub fn command(&mut self, sql: &str) -> Result<()> {
         // Transaction control must use the text protocol: MySQL cannot prepare it.
         self.runtime
@@ -347,7 +360,6 @@ impl PortableDatabase {
     pub fn write_batch(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
@@ -360,9 +372,9 @@ impl PortableDatabase {
             for (resource,visibility) in resources {
                 crate::operation::check()?; validate_relative_path(&resource.path)?;
                 let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *visibility };
-                let identity = serde_json::to_vec(&(author,agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),&resource.path))?;
+                let key = super::resource_key(author, resource.kind.as_str(), context.scope.as_str(), context.database_project_key(), &resource.path)?;
                 let now = timestamp(SystemTime::now())?;
-                sqlx::query(&query).bind(sha256(&identity)).bind(agent.as_str()).bind(resource.kind.as_str())
+                sqlx::query(&query).bind(key).bind(AGENT).bind(resource.kind.as_str())
                     .bind(context.scope.as_str()).bind(context.database_project_key()).bind(&resource.path)
                     .bind(&resource.content).bind(resource.sha256()).bind(visibility.as_str()).bind(author)
                     .bind(timestamp(resource.modified_at)?).bind(now).bind(now).execute(&mut self.connection).await
@@ -376,7 +388,6 @@ impl PortableDatabase {
         &mut self,
         viewer: &str,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
         rows: Rows<'_>,
@@ -384,7 +395,7 @@ impl PortableDatabase {
         let query = super::pull_query(rows);
         let rows = self.runtime.block_on(
             sqlx::query(&query)
-                .bind(agent.as_str())
+                .bind(AGENT)
                 .bind(context.scope.as_str())
                 .bind(context.database_project_key())
                 .bind(kind.map(ResourceKind::as_str))
@@ -397,14 +408,9 @@ impl PortableDatabase {
         )?;
         rows.iter().map(remote).collect()
     }
-    pub fn resources(
-        &mut self,
-        viewer: &str,
-        agent: Archive,
-        kind: ResourceKind,
-    ) -> Result<Vec<StoredResource>> {
+    pub fn resources(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
         let rows = self.runtime.block_on(sqlx::query("SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path")
-            .bind(agent.as_str()).bind(kind.as_str()).bind(viewer).fetch_all(&mut self.connection))?;
+            .bind(AGENT).bind(kind.as_str()).bind(viewer).fetch_all(&mut self.connection))?;
         rows.iter()
             .map(|row| {
                 Ok(StoredResource {
@@ -426,7 +432,7 @@ impl PortableDatabase {
         );
         let rows = self.runtime.block_on(
             sqlx::query(&query)
-                .bind(filter.archive.as_str())
+                .bind(AGENT)
                 .bind(filter.viewer_email)
                 .bind(filter.scope.map(Scope::as_str))
                 .bind(filter.scope.map(Scope::as_str))
@@ -472,6 +478,27 @@ impl PortableDatabase {
             self.role
         ))
     }
+}
+fn bound<'q>(sql: &'q str, values: &[Value]) -> Query<'q, sqlx::Any, AnyArguments<'q>> {
+    values
+        .iter()
+        .fold(sqlx::query(sql), |query, value| match value {
+            Value::Text(text) => query.bind(text.clone()),
+            Value::Int(number) => query.bind(*number),
+            Value::Blob(bytes) => query.bind(bytes.clone()),
+            Value::Null => query.bind(None::<String>),
+        })
+}
+fn value(row: &AnyRow, index: usize) -> Result<Value> {
+    let raw = row.try_get_raw(index)?;
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(match raw.type_info().kind() {
+        AnyTypeInfoKind::Text => Value::Text(row.try_get(index)?),
+        AnyTypeInfoKind::Blob => Value::Blob(row.try_get(index)?),
+        _ => Value::Int(row.try_get(index)?),
+    })
 }
 fn timestamp(time: SystemTime) -> Result<i64> {
     let micros = match time.duration_since(UNIX_EPOCH) {

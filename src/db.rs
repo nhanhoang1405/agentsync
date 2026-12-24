@@ -3,22 +3,23 @@ mod libsql;
 mod portable;
 mod postgres;
 mod url;
+mod value;
 
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSelection, ResourceSummary, Rows,
-    Scope, StoredResource, SyncContext, Visibility, session_id, skill_name,
+    LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope, StoredResource,
+    SyncContext, Visibility, session_id, sha256, skill_name,
 };
 use anyhow::{Context, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 pub use url::{normalize_database_url, validate_database_url};
+use value::{Value, next};
 
 pub struct ListFilter<'a> {
     pub viewer_email: &'a str,
-    pub archive: Archive,
     pub scope: Option<Scope>,
     pub kind: Option<ResourceKind>,
     pub project_key: Option<&'a str>,
@@ -59,6 +60,10 @@ fn untrusted_certificate(error: &anyhow::Error) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// The `agent` column of every row this version reads and writes.
+const AGENT: &str = "claude";
+/// The label earlier versions gave to skills and instruction files.
+const LEGACY_AGENT: &str = "codex";
 const HISTORY_PROJECTS: &str = include_str!("db/history_projects.sql");
 pub type ProjectRow = (String, String, String, String, i64);
 /// Where a stored file lives: scope, project key and archive path.
@@ -96,6 +101,21 @@ fn pull_query(rows: Rows<'_>) -> String {
     format!(
         "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR path=?) ORDER BY kind,path"
     )
+}
+
+/// Primary key of a row in the backends without a composite unique index.
+fn resource_key(author: &str, kind: &str, scope: &str, key: &str, path: &str) -> Result<String> {
+    Ok(sha256(&serde_json::to_vec(&(
+        author, AGENT, kind, scope, key, path,
+    ))?))
+}
+
+/// Rows left from the time AgentSync also synced Codex.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexData {
+    /// Number of files per kind.
+    pub files: BTreeMap<String, usize>,
+    pub bytes: u64,
 }
 
 fn from_micros(micros: i64) -> Result<SystemTime> {
@@ -182,7 +202,80 @@ impl Database {
         dispatch!(self, set_project_public, author, key, public)
     }
     pub fn migrate(&mut self) -> Result<()> {
-        dispatch!(self, migrate)
+        dispatch!(self, migrate)?;
+        // The Postgres migration renames in SQL; other keys include the label.
+        if !matches!(self.backend, Backend::Postgres(_)) {
+            self.rename_legacy_rows()?;
+        }
+        Ok(())
+    }
+    /// Run a statement with `?` placeholders. Returns the number of rows changed.
+    fn execute(&mut self, sql: &str, values: &[Value]) -> Result<u64> {
+        dispatch!(self, execute, sql, values)
+    }
+    fn query(&mut self, sql: &str, values: &[Value]) -> Result<Vec<std::vec::IntoIter<Value>>> {
+        Ok(dispatch!(self, query, sql, values)?
+            .into_iter()
+            .map(Vec::into_iter)
+            .collect())
+    }
+    /// Move skills and project instructions to the current label, keeping the
+    /// newest copy when an older version uploaded files again after the rename.
+    fn rename_legacy_rows(&mut self) -> Result<()> {
+        let select = "SELECT resource_key,author_email,kind,scope,project_key,path FROM agentsync_resources WHERE agent=? AND ((kind='skills' AND (path LIKE 'skills/%' OR path LIKE '.claude/skills/%')) OR (kind='instructions' AND scope='project'))";
+        if self.query(select, &[LEGACY_AGENT.into()])?.is_empty() {
+            return Ok(());
+        }
+        // Not `transaction`: that one ends the operation it belongs to, and a
+        // sync still follows the migration.
+        dispatch!(self, begin_sync)?;
+        let renamed = self.rename_rows(select);
+        dispatch!(
+            self,
+            command,
+            if renamed.is_ok() {
+                "COMMIT"
+            } else {
+                "ROLLBACK"
+            }
+        )?;
+        renamed
+    }
+    fn rename_rows(&mut self, select: &str) -> Result<()> {
+        for mut row in self.query(select, &[LEGACY_AGENT.into()])? {
+            let old = next(&mut row);
+            let [author, kind, scope, key, path] = [(); 5].map(|()| next(&mut row).text());
+            let new: Value = resource_key(&author?, &kind?, &scope?, &key?, &path?)?
+                .as_str()
+                .into();
+            // MySQL reads the table it changes only through a derived table.
+            self.execute("DELETE FROM agentsync_resources WHERE resource_key=? AND COALESCE(source_modified_at,updated_at) < (SELECT time FROM (SELECT COALESCE(source_modified_at,updated_at) AS time FROM agentsync_resources WHERE resource_key=? LIMIT 1) legacy)", &[new.clone(), old.clone()])?;
+            self.execute("UPDATE agentsync_resources SET agent=?,resource_key=? WHERE resource_key=? AND NOT EXISTS (SELECT 1 FROM (SELECT resource_key FROM agentsync_resources WHERE resource_key=? LIMIT 1) taken)", &[AGENT.into(), new.clone(), old.clone(), new])?;
+            self.execute(
+                "DELETE FROM agentsync_resources WHERE resource_key=?",
+                &[old],
+            )?;
+        }
+        Ok(())
+    }
+    /// What `author` still stores from Codex.
+    pub fn codex_data(&mut self, author: &str) -> Result<CodexData> {
+        let mut data = CodexData::default();
+        for mut row in self.query(
+            "SELECT kind,length(content) FROM agentsync_resources WHERE agent=? AND author_email=?",
+            &[LEGACY_AGENT.into(), author.into()],
+        )? {
+            *data.files.entry(next(&mut row).text()?).or_default() += 1;
+            data.bytes += u64::try_from(next(&mut row).int()?)?;
+        }
+        Ok(data)
+    }
+    /// Permanently delete everything `codex_data` reports.
+    pub fn remove_codex_data(&mut self, author: &str) -> Result<u64> {
+        self.execute(
+            "DELETE FROM agentsync_resources WHERE agent=? AND author_email=?",
+            &[LEGACY_AGENT.into(), author.into()],
+        )
     }
     pub fn author_identity(&mut self) -> Result<String> {
         dispatch!(self, author_identity)
@@ -196,7 +289,6 @@ impl Database {
     pub fn push(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         visibility: Visibility,
         resources: &[LocalResource],
@@ -205,50 +297,39 @@ impl Database {
             .iter()
             .map(|resource| (resource, visibility))
             .collect::<Vec<_>>();
-        self.push_with_visibility(author, agent, context, &uploads)
+        self.push_with_visibility(author, context, &uploads)
     }
     pub fn push_with_visibility(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         if self.bulk {
-            return dispatch!(self, write_batch, author, agent, context, resources);
+            return dispatch!(self, write_batch, author, context, resources);
         }
-        dispatch!(
-            self,
-            push_with_visibility,
-            author,
-            agent,
-            context,
-            resources
-        )
+        dispatch!(self, push_with_visibility, author, context, resources)
     }
     pub fn pull(
         &mut self,
         viewer: &str,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
         rows: Rows<'_>,
     ) -> Result<Vec<RemoteResource>> {
-        dispatch!(self, pull, viewer, author, agent, context, kind, rows)
+        dispatch!(self, pull, viewer, author, context, kind, rows)
     }
     /// Download the content of a file listed by an index pull.
     pub fn fetch(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         listed: &RemoteResource,
     ) -> Result<RemoteResource> {
         self.pull(
             author,
             author,
-            agent,
             context,
             Some(listed.kind),
             Rows::File(&listed.path),
@@ -260,34 +341,21 @@ impl Database {
     pub fn delete_files(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
         rows: &[ResourceLocation],
     ) -> Result<usize> {
-        dispatch!(self, delete_resources, author, agent, kind, rows)
+        dispatch!(self, delete_resources, author, kind, rows)
     }
     /// Every skill file visible to `viewer`.
     pub fn skills(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
-        dispatch!(
-            self,
-            resources,
-            viewer,
-            Archive::Skills,
-            ResourceKind::Skills
-        )
+        dispatch!(self, resources, viewer, ResourceKind::Skills)
     }
-    /// Every `AGENTS.md` file visible to `viewer`.
+    /// Every instruction file visible to `viewer`.
     pub fn instructions(&mut self, viewer: &str) -> Result<Vec<StoredResource>> {
         let kind = ResourceKind::Instructions;
-        dispatch!(
-            self,
-            resources,
-            viewer,
-            ResourceSelection::Instructions.archive(),
-            kind
-        )
+        dispatch!(self, resources, viewer, kind)
     }
-    /// Delete the `AGENTS.md` files of one of `author`'s scopes and record each
+    /// Delete the instruction files of one of `author`'s scopes and record each
     /// removal. Returns the number of files deleted.
     pub fn remove_instructions(
         &mut self,
@@ -296,13 +364,12 @@ impl Database {
         project_key: &str,
         removed_at: SystemTime,
     ) -> Result<usize> {
-        let archive = ResourceSelection::Instructions.archive();
         let kind = ResourceKind::Instructions;
-        let rows: Vec<_> = dispatch!(self, resource_paths, author, archive, kind)?
+        let rows: Vec<_> = dispatch!(self, resource_paths, author, kind)?
             .into_iter()
             .filter(|(row_scope, key, _)| *row_scope == scope && key == project_key)
             .collect();
-        let deleted = dispatch!(self, delete_resources, author, archive, kind, &rows)?;
+        let deleted = dispatch!(self, delete_resources, author, kind, &rows)?;
         let names: Vec<_> = rows.into_iter().map(|(_, key, path)| (key, path)).collect();
         dispatch!(
             self,
@@ -327,26 +394,17 @@ impl Database {
         name: &str,
         removed_at: SystemTime,
     ) -> Result<usize> {
-        let archive = Archive::Skills;
-        let rows: Vec<_> = dispatch!(self, resource_paths, author, archive, ResourceKind::Skills)?
+        let rows: Vec<_> = dispatch!(self, resource_paths, author, ResourceKind::Skills)?
             .into_iter()
             .filter(|(row_scope, key, path)| {
                 *row_scope == scope && key == project_key && skill_name(path) == Some(name)
             })
             .collect();
-        let deleted = dispatch!(
-            self,
-            delete_resources,
-            author,
-            archive,
-            ResourceKind::Skills,
-            &rows
-        )?;
+        let deleted = dispatch!(self, delete_resources, author, ResourceKind::Skills, &rows)?;
         dispatch!(
             self,
             delete_skill_versions,
             author,
-            archive,
             scope,
             project_key,
             name
@@ -363,7 +421,7 @@ impl Database {
         Ok(deleted)
     }
     /// Delete one of `author`'s projects with all of its sessions, including
-    /// their copies in the global archive, and record each session's removal.
+    /// their copies in the global and record each session's removal.
     /// Returns the number of sessions removed.
     pub fn remove_project_sessions(
         &mut self,
@@ -371,14 +429,7 @@ impl Database {
         project_key: &str,
         removed_at: SystemTime,
     ) -> Result<usize> {
-        let archive = Archive::Histories;
-        let stored = dispatch!(
-            self,
-            resource_paths,
-            author,
-            archive,
-            ResourceKind::Histories
-        )?;
+        let stored = dispatch!(self, resource_paths, author, ResourceKind::Histories)?;
         let in_project =
             |(scope, key, _): &ResourceLocation| *scope == Scope::Project && key == project_key;
         let sessions: BTreeSet<String> = stored
@@ -396,7 +447,6 @@ impl Database {
             self,
             delete_resources,
             author,
-            archive,
             ResourceKind::Histories,
             &rows
         )?;
@@ -437,13 +487,12 @@ impl Database {
         sessions: &BTreeSet<String>,
         removed_at: SystemTime,
     ) -> Result<usize> {
-        let archive = Archive::Histories;
         let kind = ResourceKind::Histories;
-        let rows: Vec<_> = dispatch!(self, resource_paths, author, archive, kind)?
+        let rows: Vec<_> = dispatch!(self, resource_paths, author, kind)?
             .into_iter()
             .filter(|(_, _, path)| session_id(path).is_some_and(|id| sessions.contains(id)))
             .collect();
-        let deleted = dispatch!(self, delete_resources, author, archive, kind, &rows)?;
+        let deleted = dispatch!(self, delete_resources, author, kind, &rows)?;
         let names: Vec<_> = sessions
             .iter()
             .map(|id| (String::new(), id.clone()))
@@ -460,13 +509,7 @@ impl Database {
     }
     #[cfg(test)]
     fn resource_paths_for_test(&mut self, author: &str) -> Result<Vec<ResourceLocation>> {
-        dispatch!(
-            self,
-            resource_paths,
-            author,
-            Archive::Histories,
-            ResourceKind::Histories
-        )
+        dispatch!(self, resource_paths, author, ResourceKind::Histories)
     }
     pub fn removals(&mut self, author: &str) -> Result<Vec<Removal>> {
         dispatch!(self, removals, author)?
@@ -587,13 +630,7 @@ mod transaction_tests {
             "skills/ab/SKILL.md",
         ]
         .map(|path| file(ResourceKind::Skills, path));
-        db.push(
-            &author,
-            Archive::Skills,
-            &global,
-            Visibility::Private,
-            &skills,
-        )?;
+        db.push(&author, &global, Visibility::Private, &skills)?;
         let one = "claude/projects/-work-one/s1.jsonl";
         let companion = "claude/projects/-work-one/s1/subagents/agent.jsonl";
         let two = "claude/projects/-work-two/s2.jsonl";
@@ -605,21 +642,13 @@ mod transaction_tests {
         };
         db.push(
             &author,
-            Archive::Histories,
             &project,
             Visibility::Private,
             &histories(&[one, companion]),
         )?;
+        db.push(&author, &other, Visibility::Private, &histories(&[two]))?;
         db.push(
             &author,
-            Archive::Histories,
-            &other,
-            Visibility::Private,
-            &histories(&[two]),
-        )?;
-        db.push(
-            &author,
-            Archive::Histories,
             &global,
             Visibility::Private,
             &histories(&[
@@ -678,8 +707,7 @@ mod transaction_tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].path, "claude/history.jsonl");
 
-        // AGENTS.md files share the skills archive; removal covers one scope.
-        let instructions = Archive::Skills;
+        // Removal covers one scope.
         let agents = |paths: &[&str]| {
             paths
                 .iter()
@@ -688,14 +716,12 @@ mod transaction_tests {
         };
         db.push(
             &author,
-            instructions,
             &global,
             Visibility::Private,
             &agents(&["AGENTS.md"]),
         )?;
         db.push(
             &author,
-            instructions,
             &project,
             Visibility::Private,
             &agents(&["AGENTS.md", "docs/AGENTS.md"]),
@@ -741,6 +767,157 @@ mod transaction_tests {
     }
 
     #[test]
+    fn sqlite_legacy_label_contract() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        legacy_label_contract(&format!("sqlite://{}", dir.path().join("db").display()))
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Postgres database in AGENTSYNC_TEST_DATABASE_URL"]
+    fn postgres_legacy_label_contract() -> Result<()> {
+        legacy_label_contract(&std::env::var("AGENTSYNC_TEST_DATABASE_URL")?)
+    }
+
+    #[test]
+    #[ignore = "requires a disposable MySQL/MariaDB database in AGENTSYNC_TEST_MYSQL_URL"]
+    fn mysql_legacy_label_contract() -> Result<()> {
+        legacy_label_contract(&std::env::var("AGENTSYNC_TEST_MYSQL_URL")?)
+    }
+
+    #[test]
+    #[ignore = "requires a disposable libSQL server in AGENTSYNC_TEST_LIBSQL_URL"]
+    fn libsql_legacy_label_contract() -> Result<()> {
+        legacy_label_contract(&std::env::var("AGENTSYNC_TEST_LIBSQL_URL")?)
+    }
+
+    /// Rows stored under the old label move to the new one; what only Codex
+    /// used stays until it is removed on request.
+    fn legacy_label_contract(url: &str) -> Result<()> {
+        let mut db = Database::connect(url, None)?;
+        db.migrate()?;
+        let author = db.author_identity()?;
+        db.register_user(&author)?;
+        let context = |scope, key: &str| SyncContext {
+            scope,
+            project_key: key.into(),
+            project_root: "/unused".into(),
+        };
+        let global = context(Scope::Global, "");
+        let project = context(Scope::Project, "legacy");
+        let push = |db: &mut Database, context: &SyncContext, kind, path: &str, text: &str, age| {
+            let file = LocalResource {
+                kind,
+                path: path.into(),
+                source: "/unused".into(),
+                content: text.into(),
+                modified_at: SystemTime::now() - std::time::Duration::from_secs(age),
+            };
+            db.push(&author, context, Visibility::Private, &[file])
+        };
+        let (skills, instructions) = (ResourceKind::Skills, ResourceKind::Instructions);
+        let legacy = [
+            (&global, skills, "skills/legacy-a/SKILL.md"),
+            (&global, skills, "skills/legacy-b/SKILL.md"),
+            (&project, skills, ".claude/skills/legacy-c/SKILL.md"),
+            (&project, instructions, "legacy/AGENTS.md"),
+            (&global, instructions, "legacy-global/AGENTS.md"),
+            (&global, ResourceKind::Histories, "codex/sessions/one.jsonl"),
+        ];
+        for (index, (context, kind, path)) in legacy.into_iter().enumerate() {
+            push(&mut db, context, kind, path, "old label", 50)?;
+            if matches!(db.backend, Backend::Postgres(_)) {
+                db.execute(
+                    "UPDATE agentsync_resources SET agent=? WHERE path=?",
+                    &[LEGACY_AGENT.into(), path.into()],
+                )?;
+                db.execute(
+                    "UPDATE agentsync_skill_versions SET agent=? WHERE skill_name LIKE ?",
+                    &[LEGACY_AGENT.into(), "legacy-%".into()],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE agentsync_resources SET agent=?,resource_key=? WHERE path=?",
+                    &[
+                        LEGACY_AGENT.into(),
+                        format!("legacy-{index}").as_str().into(),
+                        path.into(),
+                    ],
+                )?;
+            }
+        }
+        // Another device already uploaded two of them under the new label.
+        push(
+            &mut db,
+            &global,
+            skills,
+            "skills/legacy-a/SKILL.md",
+            "newer",
+            10,
+        )?;
+        push(
+            &mut db,
+            &global,
+            skills,
+            "skills/legacy-b/SKILL.md",
+            "older",
+            90,
+        )?;
+
+        db.migrate()?;
+        db.migrate()?;
+        let mut stored: Vec<_> = db
+            .skills(&author)?
+            .into_iter()
+            .chain(db.instructions(&author)?)
+            .filter(|row| row.resource.path.contains("legacy"))
+            .map(|row| {
+                let content = String::from_utf8(row.resource.content).unwrap();
+                (row.resource.path, content)
+            })
+            .collect();
+        stored.sort();
+        let expected = [
+            (".claude/skills/legacy-c/SKILL.md", "old label"),
+            ("legacy/AGENTS.md", "old label"),
+            ("skills/legacy-a/SKILL.md", "newer"),
+            ("skills/legacy-b/SKILL.md", "old label"),
+        ];
+        assert_eq!(
+            stored,
+            expected.map(|(path, text)| (path.to_owned(), text.to_owned()))
+        );
+        // A renamed row is still found by its key, so an edit updates it in place.
+        push(
+            &mut db,
+            &project,
+            instructions,
+            "legacy/AGENTS.md",
+            "edited",
+            0,
+        )?;
+        let edited = db.pull(
+            &author,
+            &author,
+            &project,
+            Some(instructions),
+            Rows::File("legacy/AGENTS.md"),
+        )?;
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].content, b"edited");
+
+        let data = db.codex_data(&author)?;
+        assert_eq!(
+            data.files,
+            BTreeMap::from([("histories".to_owned(), 1), ("instructions".to_owned(), 1)])
+        );
+        assert_eq!(data.bytes, 2 * "old label".len() as u64);
+        assert_eq!(db.remove_codex_data(&author)?, 2);
+        assert_eq!(db.codex_data(&author)?, CodexData::default());
+        assert!(db.skills(&author)?.len() >= 3);
+        Ok(())
+    }
+
+    #[test]
     fn cancelling_after_a_batch_restores_sql_and_local_files() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = Database::connect(
@@ -770,13 +947,7 @@ mod transaction_tests {
                     content: b"change".to_vec(),
                     modified_at: SystemTime::now(),
                 };
-                db.push(
-                    &author,
-                    Archive::Skills,
-                    &context,
-                    Visibility::Private,
-                    &[resource],
-                )?;
+                db.push(&author, &context, Visibility::Private, &[resource])?;
                 before_write(&original)?;
                 fs::write(&original, "changed")?;
                 before_write(&created)?;

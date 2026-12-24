@@ -1,9 +1,8 @@
 //! Remote libSQL/Turso storage using the official HTTP client and SQLite schema.
-use super::{ListFilter, url::libsql_connection};
+use super::{AGENT, ListFilter, url::libsql_connection, value::Value as Shared};
 use crate::model::{
-    Archive, LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope,
-    StoredResource, SyncContext, Visibility, parse_kind, parse_visibility, sha256,
-    validate_relative_path,
+    LocalResource, RemoteResource, ResourceKind, ResourceSummary, Rows, Scope, StoredResource,
+    SyncContext, Visibility, parse_kind, parse_visibility, validate_relative_path,
 };
 use anyhow::{Context, Result, bail};
 use libsql::params::IntoParams;
@@ -131,12 +130,11 @@ impl LibsqlDatabase {
     pub fn push_with_visibility(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
         self.begin_sync()?;
-        let result = self.write_batch(author, agent, context, resources);
+        let result = self.write_batch(author, context, resources);
         if result.is_ok() {
             self.command("COMMIT")?;
         } else {
@@ -208,12 +206,11 @@ impl LibsqlDatabase {
     pub fn resource_paths(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
     ) -> Result<Vec<super::ResourceLocation>> {
         self.with_stream(async {
             rows(&self.connection, "SELECT scope,project_key,path FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?",
-                params![author, agent.as_str(), kind.as_str()]).await?
+                params![author, AGENT, kind.as_str()]).await?
                 .iter()
                 .map(|row| Ok((scope(row, 0)?, text(row, 1)?, text(row, 2)?)))
                 .collect()
@@ -222,7 +219,7 @@ impl LibsqlDatabase {
     pub fn session_files(&mut self, author: &str) -> Result<Vec<super::SessionFileRow>> {
         self.with_stream(async {
             rows(&self.connection, "SELECT scope,project_key,path,COALESCE(source_modified_at,updated_at) FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=?",
-                params![author, Archive::Histories.as_str(), ResourceKind::Histories.as_str()]).await?
+                params![author, AGENT, ResourceKind::Histories.as_str()]).await?
                 .iter()
                 .map(|row| Ok((scope(row, 0)?, text(row, 1)?, text(row, 2)?, integer(row, 3)?)))
                 .collect()
@@ -231,7 +228,6 @@ impl LibsqlDatabase {
     pub fn delete_resources(
         &mut self,
         author: &str,
-        agent: Archive,
         kind: ResourceKind,
         rows: &[super::ResourceLocation],
     ) -> Result<usize> {
@@ -240,7 +236,7 @@ impl LibsqlDatabase {
             for (row_scope, key, path) in rows {
                 crate::operation::check()?;
                 deleted += request(self.connection.execute("DELETE FROM agentsync_resources WHERE author_email=? AND agent=? AND kind=? AND scope=? AND project_key=? AND path=?",
-                    params![author, agent.as_str(), kind.as_str(), row_scope.as_str(), key.clone(), path.clone()])).await?;
+                    params![author, AGENT, kind.as_str(), row_scope.as_str(), key.clone(), path.clone()])).await?;
             }
             Ok(usize::try_from(deleted)?)
         })
@@ -248,7 +244,6 @@ impl LibsqlDatabase {
     pub fn delete_skill_versions(
         &mut self,
         _author: &str,
-        _agent: Archive,
         _scope: Scope,
         _key: &str,
         _name: &str,
@@ -294,6 +289,30 @@ impl LibsqlDatabase {
                 .collect()
         })
     }
+    pub fn execute(&mut self, sql: &str, values: &[Shared]) -> Result<u64> {
+        self.with_stream(async { request(self.connection.execute(sql, bound(values))).await })
+    }
+    pub fn query(&mut self, sql: &str, values: &[Shared]) -> Result<Vec<Vec<Shared>>> {
+        self.with_stream(async {
+            rows(&self.connection, sql, bound(values))
+                .await?
+                .iter()
+                .map(|row| {
+                    (0..row.column_count())
+                        .map(|column| {
+                            Ok(match row.get_value(column)? {
+                                Value::Text(text) => Shared::Text(text),
+                                Value::Integer(number) => Shared::Int(number),
+                                Value::Blob(bytes) => Shared::Blob(bytes),
+                                Value::Null => Shared::Null,
+                                Value::Real(_) => bail!("unexpected libSQL number"),
+                            })
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+    }
     pub fn command(&mut self, sql: &str) -> Result<()> {
         // Stop between requests so the heartbeat can never open a new stream after commit.
         if let Some(heartbeat) = self.heartbeat.take() {
@@ -314,7 +333,6 @@ impl LibsqlDatabase {
     pub fn write_batch(
         &mut self,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         resources: &[(&LocalResource, Visibility)],
     ) -> Result<usize> {
@@ -327,10 +345,10 @@ impl LibsqlDatabase {
             let transaction = &self.connection;
                 for (resource,requested) in resources {
                     let visibility = if resource.kind == ResourceKind::Histories { Visibility::Private } else { *requested };
-                    let identity = serde_json::to_vec(&(author,agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),&resource.path))?;
+                    let key = super::resource_key(author, resource.kind.as_str(), context.scope.as_str(), context.database_project_key(), &resource.path)?;
                     let now = timestamp(SystemTime::now())?;
                     request(transaction.execute("INSERT INTO agentsync_resources(resource_key,agent,kind,scope,project_key,path,content,content_sha256,visibility,author_email,source_modified_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(resource_key) DO UPDATE SET content=excluded.content,content_sha256=excluded.content_sha256,visibility=excluded.visibility,source_modified_at=excluded.source_modified_at,sync_version=agentsync_resources.sync_version+1,updated_at=excluded.updated_at",
-                        params![sha256(&identity),agent.as_str(),resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),resource.path.clone(),resource.content.clone(),resource.sha256(),visibility.as_str(),author,timestamp(resource.modified_at)?,now,now])).await
+                        params![key,AGENT,resource.kind.as_str(),context.scope.as_str(),context.database_project_key(),resource.path.clone(),resource.content.clone(),resource.sha256(),visibility.as_str(),author,timestamp(resource.modified_at)?,now,now])).await
                         .with_context(|| format!("could not upload {}",resource.path))?;
                 }
             Ok(resources.len())
@@ -340,7 +358,6 @@ impl LibsqlDatabase {
         &mut self,
         viewer: &str,
         author: &str,
-        agent: Archive,
         context: &SyncContext,
         kind: Option<ResourceKind>,
         rows: Rows<'_>,
@@ -351,7 +368,7 @@ impl LibsqlDatabase {
                 &self.connection,
                 &query,
                 params![
-                    agent.as_str(),
+                    AGENT,
                     context.scope.as_str(),
                     context.database_project_key(),
                     kind.map(ResourceKind::as_str),
@@ -366,21 +383,16 @@ impl LibsqlDatabase {
             data.iter().map(remote).collect()
         })
     }
-    pub fn resources(
-        &mut self,
-        viewer: &str,
-        agent: Archive,
-        kind: ResourceKind,
-    ) -> Result<Vec<StoredResource>> {
+    pub fn resources(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
         self.with_stream(async {
-            let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path",params![agent.as_str(),kind.as_str(),viewer]).await?;
+            let data = rows(&self.connection,"SELECT kind,path,content,content_sha256,visibility,author_email,source_modified_at,sync_version,scope,project_key FROM agentsync_resources WHERE agent=? AND kind=? AND (visibility='public' OR author_email=?) ORDER BY author_email,scope,project_key,path",params![AGENT,kind.as_str(),viewer]).await?;
             data.iter().map(|row| Ok(StoredResource {scope:scope(row,8)?,project_key:text(row,9)?,resource:remote(row)?})).collect()
         })
     }
     pub fn list(&mut self, filter: ListFilter<'_>) -> Result<Vec<ResourceSummary>> {
         self.with_stream(async {
             let data = rows(&self.connection,"SELECT kind,scope,project_key,path,length(content),visibility,author_email,updated_at,sync_version FROM agentsync_resources WHERE agent=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR scope=?) AND (? IS NULL OR kind=?) AND (? IS NULL OR project_key=?) AND (? IS NULL OR visibility=?) AND (? IS NULL OR author_email=?) ORDER BY updated_at DESC,author_email,path",
-                params![filter.archive.as_str(),filter.viewer_email,filter.scope.map(Scope::as_str),filter.scope.map(Scope::as_str),filter.kind.map(ResourceKind::as_str),filter.kind.map(ResourceKind::as_str),filter.project_key,filter.project_key,filter.visibility.map(Visibility::as_str),filter.visibility.map(Visibility::as_str),filter.author,filter.author]).await?;
+                params![AGENT,filter.viewer_email,filter.scope.map(Scope::as_str),filter.scope.map(Scope::as_str),filter.kind.map(ResourceKind::as_str),filter.kind.map(ResourceKind::as_str),filter.project_key,filter.project_key,filter.visibility.map(Visibility::as_str),filter.visibility.map(Visibility::as_str),filter.author,filter.author]).await?;
             data.iter().map(|row| {
                 let date = chrono::DateTime::from_timestamp_micros(integer(row,7)?).context("invalid stored update timestamp")?;
                 Ok(ResourceSummary {kind:parse_kind(&text(row,0)?)?,scope:scope(row,1)?,project_key:text(row,2)?,path:text(row,3)?,size:integer(row,4)?,visibility:parse_visibility(&text(row,5)?)?,author_email:text(row,6)?,updated_at:date.format("%Y-%m-%d %H:%M:%S").to_string(),sync_version:integer(row,8)?})
@@ -393,6 +405,17 @@ impl LibsqlDatabase {
             Ok("libSQL/Turso".into())
         })
     }
+}
+fn bound(values: &[Shared]) -> Vec<Value> {
+    values
+        .iter()
+        .map(|value| match value {
+            Shared::Text(text) => Value::Text(text.clone()),
+            Shared::Int(number) => Value::Integer(*number),
+            Shared::Blob(bytes) => Value::Blob(bytes.clone()),
+            Shared::Null => Value::Null,
+        })
+        .collect()
 }
 // Bound each network wait while allowing large transfers to keep making progress.
 async fn request<T>(operation: impl Future<Output = libsql::Result<T>>) -> Result<T> {

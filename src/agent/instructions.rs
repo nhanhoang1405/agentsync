@@ -1,13 +1,9 @@
-//! `AGENTS.md` instruction files: the global file in the Codex home and the
-//! files at a project's root and in its subdirectories.
+//! Instruction files: `CLAUDE.md` in the Claude home, and the `CLAUDE.md`,
+//! `CLAUDE.local.md` and `AGENTS.md` files of a project and its subdirectories.
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use directories::BaseDirs;
+use anyhow::{Result, bail};
 use walkdir::DirEntry;
 
 use super::{
@@ -16,7 +12,16 @@ use super::{
 };
 use crate::model::{RemoteResource, ResourceKind, Scope, SyncContext, validate_relative_path};
 
-pub const FILE_NAME: &str = "AGENTS.md";
+const GLOBAL_FILE: &str = "CLAUDE.md";
+const PROJECT_FILES: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
+/// The one instruction file read from a hidden folder.
+const NESTED_FILE: &str = ".claude/CLAUDE.md";
+/// Git pathspecs that cover every project instruction file.
+pub(crate) const PATHSPECS: [&str; 3] = [
+    ":(glob)**/CLAUDE.md",
+    ":(glob)**/CLAUDE.local.md",
+    ":(glob)**/AGENTS.md",
+];
 
 /// Directories that hold dependencies or build output rather than instructions.
 const SKIPPED_DIRECTORIES: [&str; 6] = [
@@ -33,25 +38,13 @@ pub struct InstructionsAdapter {
 }
 
 impl InstructionsAdapter {
-    /// The global file lives in `$CODEX_HOME`, `~/.codex` by default.
-    pub fn new() -> Result<Self> {
-        let home = match env::var_os("CODEX_HOME") {
-            Some(path) => PathBuf::from(path),
-            None => BaseDirs::new()
-                .context("could not locate the user home directory")?
-                .home_dir()
-                .join(".codex"),
-        };
-        Ok(Self { home })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_home(home: PathBuf) -> Self {
+    /// `home` is the Claude configuration directory.
+    pub fn new(home: PathBuf) -> Self {
         Self { home }
     }
 
-    pub fn global_file(&self) -> PathBuf {
-        self.home.join(FILE_NAME)
+    fn global_file(&self) -> PathBuf {
+        self.home.join(GLOBAL_FILE)
     }
 
     pub fn discover(&self, context: &SyncContext, discovery: &mut Discovery) -> Result<()> {
@@ -64,28 +57,46 @@ impl InstructionsAdapter {
                 {
                     collect_file(
                         &path,
-                        FILE_NAME.into(),
+                        GLOBAL_FILE.into(),
                         ResourceKind::Instructions,
                         discovery,
                     )?;
                 }
                 Ok(())
             }
-            Scope::Project => collect_tree(
-                &context.project_root,
-                Path::new(""),
-                ResourceKind::Instructions,
-                discovery,
-                |entry| entry.depth() == 0 || is_project_directory(entry),
-                |path| path.file_name().is_some_and(|name| name == FILE_NAME),
-            ),
+            Scope::Project => {
+                let nested = context.project_root.join(NESTED_FILE);
+                if nested
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    collect_file(
+                        &nested,
+                        NESTED_FILE.into(),
+                        ResourceKind::Instructions,
+                        discovery,
+                    )?;
+                }
+                collect_tree(
+                    &context.project_root,
+                    Path::new(""),
+                    ResourceKind::Instructions,
+                    discovery,
+                    |entry| entry.depth() == 0 || is_project_directory(entry),
+                    |path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| PROJECT_FILES.contains(&name))
+                    },
+                )
+            }
         }
     }
 
     pub fn destination(&self, context: &SyncContext, resource: &RemoteResource) -> Result<PathBuf> {
         validate_relative_path(&resource.path)?;
         match context.scope {
-            Scope::Global if resource.path == FILE_NAME => Ok(self.global_file()),
+            Scope::Global if resource.path == GLOBAL_FILE => Ok(self.global_file()),
             Scope::Project if valid_project_path(&resource.path) => {
                 Ok(context.project_root.join(&resource.path))
             }
@@ -110,14 +121,15 @@ impl InstructionsAdapter {
 /// Accept `AGENTS.md` at the root or in a visible, non-dependency subdirectory.
 fn valid_project_path(path: &str) -> bool {
     let mut parts = path.split('/').collect::<Vec<_>>();
-    parts.pop() == Some(FILE_NAME)
-        && parts
-            .iter()
-            .all(|part| !part.starts_with('.') && !SKIPPED_DIRECTORIES.contains(part))
+    path == NESTED_FILE
+        || parts
+            .pop()
+            .is_some_and(|name| PROJECT_FILES.contains(&name))
+            && parts
+                .iter()
+                .all(|part| !part.starts_with('.') && !SKIPPED_DIRECTORIES.contains(part))
 }
 
-/// Skip hidden folders (including `.git`), dependency and build folders, and
-/// nested repositories, which are projects of their own.
 fn is_project_directory(entry: &DirEntry) -> bool {
     let Some(name) = entry.file_name().to_str() else {
         return false;
@@ -161,7 +173,10 @@ mod tests {
         let root = temporary.path().join("app");
         for path in [
             "AGENTS.md",
-            "crates/core/AGENTS.md",
+            "CLAUDE.local.md",
+            ".claude/CLAUDE.md",
+            ".claude/worktrees/x/CLAUDE.md",
+            "crates/core/CLAUDE.md",
             "crates/core/README.md",
             "node_modules/pkg/AGENTS.md",
             ".github/AGENTS.md",
@@ -172,7 +187,7 @@ mod tests {
             fs::write(file, "rules").unwrap();
         }
         fs::create_dir_all(root.join("vendored/.git")).unwrap();
-        let adapter = InstructionsAdapter::with_home(temporary.path().join("codex"));
+        let adapter = InstructionsAdapter::new(temporary.path().join("claude"));
         let mut discovery = Discovery::default();
         adapter
             .discover(&context(Scope::Project, &root), &mut discovery)
@@ -183,39 +198,48 @@ mod tests {
             .map(|resource| resource.path.as_str())
             .collect::<Vec<_>>();
         paths.sort();
-        assert_eq!(paths, ["AGENTS.md", "crates/core/AGENTS.md"]);
+        assert_eq!(
+            paths,
+            [
+                ".claude/CLAUDE.md",
+                "AGENTS.md",
+                "CLAUDE.local.md",
+                "crates/core/CLAUDE.md"
+            ]
+        );
     }
 
     #[test]
-    fn global_file_lives_in_the_codex_home() {
+    fn the_global_file_lives_in_the_claude_home() {
         let temporary = tempfile::tempdir().unwrap();
-        let adapter = InstructionsAdapter::with_home(temporary.path().join("codex"));
+        let adapter = InstructionsAdapter::new(temporary.path().join("claude"));
         let global = context(Scope::Global, temporary.path());
         let mut discovery = Discovery::default();
         adapter.discover(&global, &mut discovery).unwrap();
         assert!(discovery.resources.is_empty());
 
         assert_eq!(
-            adapter.write(&global, &remote("AGENTS.md")).unwrap(),
+            adapter.write(&global, &remote("CLAUDE.md")).unwrap(),
             WriteOutcome::Created
         );
         assert_eq!(
-            fs::read_to_string(temporary.path().join("codex/AGENTS.md")).unwrap(),
+            fs::read_to_string(temporary.path().join("claude/CLAUDE.md")).unwrap(),
             "# Rules\n"
         );
         adapter.discover(&global, &mut discovery).unwrap();
-        assert_eq!(discovery.resources[0].path, "AGENTS.md");
-        assert!(
-            adapter
-                .destination(&global, &remote("sub/AGENTS.md"))
-                .is_err()
-        );
+        assert_eq!(discovery.resources[0].path, "CLAUDE.md");
+        for invalid in ["AGENTS.md", "sub/CLAUDE.md", "settings.json"] {
+            assert!(
+                adapter.destination(&global, &remote(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
-    fn remote_paths_must_name_an_agents_file_in_the_project() {
+    fn remote_paths_must_name_an_instruction_file_in_the_project() {
         let temporary = tempfile::tempdir().unwrap();
-        let adapter = InstructionsAdapter::with_home(temporary.path().join("codex"));
+        let adapter = InstructionsAdapter::new(temporary.path().join("claude"));
         let project = context(Scope::Project, temporary.path());
         assert_eq!(
             adapter
