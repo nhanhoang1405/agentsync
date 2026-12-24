@@ -374,9 +374,9 @@ impl LibsqlDatabase {
                     kind.map(ResourceKind::as_str),
                     kind.map(ResourceKind::as_str),
                     author,
-                    viewer,
                     rows.path(),
-                    rows.path()
+                    rows.path(),
+                    viewer
                 ],
             )
             .await?;

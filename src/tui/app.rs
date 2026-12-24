@@ -2,7 +2,7 @@ mod tree;
 mod view;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -18,6 +18,7 @@ use ratatui_textarea::TextArea;
 
 use super::{clipboard::TextClipboard, output::Output, widgets as ui};
 use crate::{
+    agent::MissingPlugin,
     config::Config,
     db::FileVersion,
     model::{ResourceKind, Scope, Visibility},
@@ -27,7 +28,7 @@ use crate::{
 };
 
 /// Each tab has a pane with local items and one with archived items.
-const TABS: [&str; 4] = ["Skills", "Instructions", "Memory", "History"];
+const TABS: [&str; 5] = ["Skills", "Instructions", "Memory", "Config", "History"];
 const PANES: usize = TABS.len() * 2;
 /// First pane of the History tab, which has no file reader.
 const HISTORY: usize = PANES - 2;
@@ -37,6 +38,7 @@ fn document_kind(pane: usize) -> Option<ResourceKind> {
     match pane / 2 {
         1 => Some(ResourceKind::Instructions),
         2 => Some(ResourceKind::Memory),
+        3 => Some(ResourceKind::Config),
         _ => None,
     }
 }
@@ -106,6 +108,9 @@ impl Item {
             Self::Documents(set) => {
                 let location = match (&set.author_email, set.scope) {
                     (Some(author), _) => format!("Author: {author} | v{}", set.sync_version),
+                    (None, Scope::Global) if set.kind == ResourceKind::Config => {
+                        "Files in the Claude configuration directory.\nOnly portable settings are listed and synced.".into()
+                    }
                     (None, Scope::Global) => {
                         "CLAUDE.md in the Claude configuration directory".into()
                     }
@@ -117,7 +122,7 @@ impl Item {
                     "F6: push these files\nF4: old copies"
                 };
                 format!(
-                    "{} [{}]\n{location}\n{} {}\n\nEnter or Right: expand\nSelect a file to read it.\n{actions}",
+                    "{} [{}]\n{location}\n{} {}\n\nEnter or Right: expand\nSelect a file to read it.\n{actions}{}",
                     set.name,
                     set.scope,
                     set.files.len(),
@@ -125,13 +130,34 @@ impl Item {
                         "file"
                     } else {
                         "files"
-                    }
+                    },
+                    plugin_hint(&set.missing_plugins)
                 )
             }
             Self::Project(_) => self.label(),
         }
     }
 }
+/// How to install the plugins that are enabled but missing on this device.
+fn plugin_hint(missing: &[MissingPlugin]) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let mut text = "\n\nEnabled, but not installed on this device:".to_owned();
+    for plugin in missing {
+        text.push_str(&format!("\nclaude plugin install {}", plugin.id));
+    }
+    let unknown: BTreeSet<_> = missing
+        .iter()
+        .filter_map(|plugin| plugin.unknown_marketplace.as_deref())
+        .collect();
+    if !unknown.is_empty() {
+        let names = Vec::from_iter(unknown).join(", ");
+        text.push_str(&format!("\n\nAdd these marketplaces first: {names}"));
+    }
+    text
+}
+
 /// The saved URL is ignored while an environment override is set.
 fn override_note() -> &'static str {
     if std::env::var("AGENTSYNC_DATABASE_URL").is_ok_and(|url| !url.trim().is_empty()) {
@@ -1344,11 +1370,12 @@ mod tests {
                 "F6 Push",
                 "F7 Pull",
                 "F1 Help",
-                "F2 Config",
+                "F2 Database",
                 "Alt+1 Skills",
                 "Alt+2 Instructions",
                 "Alt+3 Memory",
-                "Alt+4 History",
+                "Alt+4 Config",
+                "Alt+5 History",
                 "^Q Quit",
             ] {
                 assert!(
@@ -1716,8 +1743,39 @@ mod tree_tests {
                     content: "docs rules".into(),
                 },
             ],
+            missing_plugins: Vec::new(),
         }
     }
+    #[test]
+    fn config_tab_shows_how_to_install_missing_plugins() {
+        let mut app = App::empty(None);
+        app.key(KeyEvent::new(K::Char('4'), M::ALT));
+        assert_eq!(document_kind(app.tab), Some(ResourceKind::Config));
+        let missing = |id: &str, marketplace: Option<&str>| MissingPlugin {
+            id: id.into(),
+            unknown_marketplace: marketplace.map(Into::into),
+        };
+        let settings = DocumentSetView {
+            kind: ResourceKind::Config,
+            scope: Scope::Global,
+            missing_plugins: vec![missing("a@official", None), missing("b@team", Some("team"))],
+            ..instructions(None)
+        };
+        app.browsers[6].replace(vec![Item::Documents(settings)]);
+        app.select(0);
+        let text = super::tests::render_for_tree(&mut app, 100, 30);
+        for label in [
+            "Local config",
+            "Remote config",
+            "Only portable settings are listed",
+            "claude plugin install a@official",
+            "claude plugin install b@team",
+            "Add these marketplaces first: team",
+        ] {
+            assert!(text.contains(label), "{label}\n{text}");
+        }
+    }
+
     #[test]
     fn old_copies_are_listed_previewed_and_restored() {
         let mut app = App::empty(Some(Config::from_url("sqlite:///unused.db".into())));
@@ -1805,7 +1863,7 @@ mod tree_tests {
         ] {
             assert!(text.contains(label), "{label}\n{text}");
         }
-        app.key(KeyEvent::new(K::Char('4'), M::ALT));
+        app.key(KeyEvent::new(K::Char('5'), M::ALT));
         assert_eq!(app.tab, HISTORY);
         let text = super::tests::render_for_tree(&mut app, 72, 26);
         assert!(text.contains("Local projects"), "{text}");

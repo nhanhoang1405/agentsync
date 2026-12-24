@@ -423,9 +423,9 @@ impl PortableDatabase {
                 .bind(kind.map(ResourceKind::as_str))
                 .bind(kind.map(ResourceKind::as_str))
                 .bind(author)
+                .bind(rows.path())
+                .bind(rows.path())
                 .bind(viewer)
-                .bind(rows.path())
-                .bind(rows.path())
                 .fetch_all(&mut self.connection),
         )?;
         rows.iter()

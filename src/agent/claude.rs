@@ -14,7 +14,7 @@ use directories::BaseDirs;
 use super::{
     Discovery, WriteOutcome,
     files::{
-        collect_file, collect_tree, latest_history_timestamp, path_is_within,
+        collect_file, collect_tree, is_hidden, latest_history_timestamp, path_is_within,
         reject_symlink_ancestors, session_cwd, write_file,
     },
 };
@@ -360,11 +360,6 @@ pub(crate) fn is_session_id(name: &str) -> bool {
         && name
             .chars()
             .all(|character| character.is_ascii_hexdigit() || character == '-')
-}
-
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 fn is_companion_directory(name: &std::ffi::OsStr) -> bool {

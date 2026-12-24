@@ -131,7 +131,7 @@ impl App {
             "F5 Sync",
             "F6 Push",
             "F7 Pull",
-            "F2 Config",
+            "F2 Database",
             "F1 Help",
             "^Q Quit",
         ];
@@ -218,20 +218,20 @@ impl App {
             Some(Dialog::Remove(action)) => {
                 let text = match action {
                     Action::RemoveSkill(skill) => format!(
-                        "Remove skill {} [{}] from the archive?\nAll {} files and saved versions are deleted from the database. Local copies stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps it.",
+                        "Remove skill {} [{}] from the archive?\nAll {} files and old copies are deleted from the database. Local copies stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps it.",
                         skill.name,
                         skill.scope,
                         skill.files.len()
                     ),
                     Action::RemoveDocuments(set) => format!(
-                        "Remove the {} of {} [{}] from the archive?\nAll {} archived files are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        "Remove the {} of {} [{}] from the archive?\nAll {} archived files and their old copies are deleted from the database. Local files stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
                         set.kind,
                         set.name,
                         set.scope,
                         set.files.len()
                     ),
                     Action::RemoveProject(project) => format!(
-                        "Remove project {} and its {} sessions from the archive?\nTranscripts are deleted from the database. Local transcripts stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
+                        "Remove project {} and its {} sessions from the archive?\nTranscripts and their old copies are deleted from the database. Local transcripts stay, and sync will not upload them again unless they change.\nEnter removes. Esc keeps them.",
                         project.name, project.sessions
                     ),
                     _ => String::new(),
@@ -285,7 +285,7 @@ impl App {
                 ("", false, "Restore")
             }
             _ => (
-                "Alt+1 to Alt+4: Skills, Instructions, Memory, History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nF4: old copies of the selected files or project\nHistory F8: change visibility | F9: never sync this project\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
+                "Alt+1 to Alt+5: Skills, Instructions, Memory, Config, History\nTab / Shift+Tab: browser and plain-text reader\nArrows: navigate / expand / collapse | Enter: open | Esc: back\nF5: sync all | Esc during sync: cancel and roll back\nF2: change or clear the database connection\nF6: push | F7: pull | Delete: remove remote item\nF4: old copies of the selected files or project\nHistory F8: change visibility | F9: never sync this project\nCtrl+S: sync all | F3: refresh | /: filter\nReader: mouse drag / Shift+arrows, Ctrl+A, Ctrl+C\nCtrl+Q: quit after running work completes",
                 false,
                 "Close",
             ),
@@ -331,7 +331,7 @@ fn tab_labels(width: u16) -> Vec<String> {
             .map(|(index, name)| format!(" {shortcut}{} {name}{}", index + 1, " ".repeat(gap)))
             .collect()
     };
-    [("Alt+", 3), ("Alt+", 1), ("", 1)]
+    [("Alt+", 3), ("Alt+", 1), ("Alt+", 0), ("", 1)]
         .into_iter()
         .map(|(shortcut, gap)| labels(shortcut, gap))
         .find(|labels| labels.iter().map(String::len).sum::<usize>() <= usize::from(width))

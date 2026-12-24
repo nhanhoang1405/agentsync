@@ -1,6 +1,7 @@
 //! Filesystem conventions, kept apart from the sync engine.
 
 mod claude;
+mod configuration;
 mod files;
 mod instructions;
 
@@ -10,6 +11,7 @@ use crate::model::LocalResource;
 
 pub use claude::ClaudeAdapter;
 pub(crate) use claude::{is_managed_skill_path, is_session_id, project_directory_name};
+pub use configuration::{ConfigurationAdapter, MissingPlugin};
 pub(crate) use files::{reject_symlink_ancestors, session_cwd, slash_path as archive_path};
 pub use instructions::InstructionsAdapter;
 pub(crate) use instructions::PATHSPECS as INSTRUCTION_PATHSPECS;

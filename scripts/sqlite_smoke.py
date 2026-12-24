@@ -354,7 +354,7 @@ def cross_device():
             session.send(b"\x1b[B\x1b[B")
             session.wait_for("# Project rules")
             session.wait_for("File: AGENTS.md")
-            session.send(b"\x1b4")
+            session.send(b"\x1b5")
             session.wait_for("renamed-checkout")
             session.wait_for("2 sessions [private] renamed-checkout")
             session.wait_absent("Remote projects · refreshing", timeout=20)
@@ -479,6 +479,27 @@ def documents():
         assert (memory["two"] / "b.md").read_text() == "b"
 
 
+def new_device():
+    """One sync is enough on a device that learns its projects from the sessions it receives."""
+    with tempfile.TemporaryDirectory(prefix="agentsync-new-device-") as directory:
+        devices = Devices(directory)
+        one, two = devices.home("one"), devices.home("two")
+        # Both devices keep the clone at the same path.
+        clone, session = devices.clones["one"], "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21"
+        write(devices.folder("one") / f"{session}.jsonl", json.dumps({"type": "user", "sessionId": session, "cwd": str(clone), "message": {"content": "hi"}}) + "\n")
+        write(devices.folder("one") / "memory/note.md", "note")
+        write(one / "CLAUDE.md", "rules")
+        devices.sync("one")
+        elsewhere = devices.root / "two/empty"
+        elsewhere.mkdir()
+        output = devices.run("two", "sync-all", cwd=elsewhere)
+        assert "Uploaded: 0 | Downloaded: 3" in output, output
+        folder = devices.folder("two", clone)
+        assert (folder / f"{session}.jsonl").is_file() and (folder / "memory/note.md").read_text() == "note"
+        assert (two / "CLAUDE.md").read_text() == "rules"
+        assert "Uploaded: 0 | Downloaded: 0" in devices.run("two", "sync-all", cwd=elsewhere)
+
+
 def restore_and_exclude():
     """F4 brings an old copy back on every device; F9 keeps a project off the archive."""
     with tempfile.TemporaryDirectory(prefix="agentsync-restore-") as directory:
@@ -518,7 +539,7 @@ def restore_and_exclude():
             tui.send(b"\r")
             tui.wait_for("Restored CLAUDE.md.", timeout=20)
             assert (one / "CLAUDE.md").read_text() == "first\n" and kept("instructions")[0] == "second\n"
-            tui.send(b"\x1b4")
+            tui.send(b"\x1b5")
             tui.wait_for("1 session [private] app")
             tui.wait_absent("refreshing", timeout=20)
             tui.send(b"\x1bOS")
@@ -574,10 +595,77 @@ def restore_and_exclude():
         assert (two / "history.jsonl").read_text().count("secret") == 2
 
 
+def configuration():
+    """Portable settings and personal files sync; everything else in the home stays local."""
+    with tempfile.TemporaryDirectory(prefix="agentsync-configuration-") as directory:
+        devices = Devices(directory)
+        one, two = devices.home("one"), devices.home("two")
+        settings = lambda home: json.loads((home / "settings.json").read_text())
+        archived = lambda: json.loads(devices.sql("SELECT content FROM agentsync_resources WHERE path='settings.json'")[0][0])
+        first = {"env": {"TOKEN": "private-value"}, "theme": "dark", "permissions": {"allow": ["private-value"]},
+                 "hooks": {"Stop": ["private-value"]}, "enabledPlugins": {"tool@market": True}}
+        second = {"model": "opus", "env": {"HOME_TWO": "private-value"}, "theme": "light"}
+        write(one / "settings.json", json.dumps(first), age=500)
+        write(two / "settings.json", json.dumps(second), age=10)
+        write(one / "agents/reviewer.md", "agent")
+        write(one / "commands/team/ship.md", "command")
+        write(one / "keybindings.json", "{}")
+        write(one / "settings.local.json", "private-value")
+        write(one / ".credentials.json", "private-value")
+        write(one / ".claude.json", "private-value")
+        write(one / "plugins/installed_plugins.json", json.dumps({"plugins": {"tool@market": [{}]}}))
+        devices.sync("one")
+        assert settings(one) == first and archived() == {"enabledPlugins": {"tool@market": True}, "theme": "dark"}
+        assert "Old copies kept (F4): 1" in devices.sync("two")
+        assert settings(two) == {"env": second["env"], **archived()}
+        assert (two / "agents/reviewer.md").read_text() == "agent" and (two / "commands/team/ship.md").is_file()
+        assert not (two / "plugins").exists() and not (two / ".credentials.json").exists()
+
+        # Local settings never cause an upload; portable ones reach the other device.
+        write(two / "settings.json", json.dumps({**settings(two), "env": {}, "theme": "dark"}))
+        assert "Uploaded: 0 | Downloaded: 0" in devices.sync("two")
+        write(two / "settings.json", json.dumps({**settings(two), "theme": "light"}))
+        assert "Uploaded: 1" in devices.sync("two")
+        assert "Downloaded: 1" in devices.sync("one")
+        assert settings(one) == {**first, "theme": "light"}
+        assert "Uploaded: 0 | Downloaded: 0" in devices.sync("one")
+
+        # An archive someone tampered with cannot add hooks.
+        planted = json.dumps({"hooks": {"Stop": []}, "theme": "planted"}).encode()
+        devices.sql("UPDATE agentsync_resources SET content=?, content_sha256=? WHERE path='settings.json'", planted, hashlib.sha256(planted).hexdigest())
+        devices.sync("one")
+        assert settings(one) == {key: value for key, value in {**first, "theme": "planted"}.items() if key != "enabledPlugins"}
+        devices.sync("one")
+        assert archived() == {"theme": "planted"}
+
+        # Broken settings and linked files are left alone without failing the sync.
+        write(two / "settings.json", "{ broken")
+        (two / "agents/reviewer.md").unlink()
+        (two / "agents/reviewer.md").symlink_to(devices.root / "elsewhere.md")
+        write(devices.root / "dotfiles.md", "linked")
+        write(one / "CLAUDE.md", "rules")
+        (two / "CLAUDE.md").symlink_to(devices.root / "dotfiles.md")
+        for device in ("one", "two"):
+            devices.sync(device)
+        assert (two / "settings.json").read_text() == "{ broken"
+        assert (two / "CLAUDE.md").is_symlink() and (devices.root / "dotfiles.md").read_text() == "linked"
+        assert not any(b"private-value" in content for (content,) in devices.sql("SELECT content FROM agentsync_resources UNION ALL SELECT content FROM agentsync_file_versions"))
+
+        write(two / "settings.json", json.dumps({"enabledPlugins": {"tool@market": True}}))
+        env = {"CLAUDE_CONFIG_DIR": str(two), "AGENTSYNC_DATABASE_URL": f"sqlite://{devices.archive}", "AGENTSYNC_CLIPBOARD": "internal"}
+        with TuiSession(BINARY, env=env, cwd=devices.clones["two"], config_dir=devices.root / "two/config") as tui:
+            tui.send(b"\x1b4")
+            tui.wait_for("Local config")
+            tui.wait_for("claude plugin install tool@market")
+            tui.wait_for("Add these marketplaces first: market")
+            tui.send(b"\x11")
+            tui.wait_exit()
+
+
 def main():
-    for part in (single_device, cross_device, resume_and_expiry, shared_files, documents, restore_and_exclude):
+    for part in (single_device, cross_device, resume_and_expiry, shared_files, documents, new_device, restore_and_exclude, configuration):
         part()
-    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker, prompt history merge, Git-tracked files, archived trash, instructions, memory, old copies, excluded projects")
+    print("SQLite smoke passed: sync, archive integrity, cross-device Claude restore, resume repair, expiry, detached worker, prompt history merge, Git-tracked files, archived trash, instructions, memory, old copies, excluded projects, configuration")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context, Result};
 
 use crate::{
-    agent::{ClaudeAdapter, INSTRUCTION_PATHSPECS, InstructionsAdapter, WriteOutcome},
+    agent::{
+        ClaudeAdapter, ConfigurationAdapter, INSTRUCTION_PATHSPECS, InstructionsAdapter,
+        WriteOutcome, reject_symlink_ancestors,
+    },
     config::config_path,
     history::{SessionSummary, discover_sessions},
     model::{
@@ -31,6 +34,7 @@ pub(crate) struct Checkout {
 pub(crate) struct Workspace {
     pub claude: ClaudeAdapter,
     instructions: InstructionsAdapter,
+    pub configuration: ConfigurationAdapter,
     /// Files Git tracks in each project, read once per operation.
     tracked: RefCell<HashMap<PathBuf, BTreeSet<String>>>,
 }
@@ -40,6 +44,7 @@ impl Workspace {
         let claude = ClaudeAdapter::new()?;
         Ok(Self {
             instructions: InstructionsAdapter::new(claude.home().to_owned()),
+            configuration: ConfigurationAdapter::new(claude.home().to_owned()),
             claude,
             tracked: RefCell::default(),
         })
@@ -154,6 +159,9 @@ impl Workspace {
         if selection.includes(ResourceKind::Instructions) {
             self.instructions.discover(context, &mut discovery)?;
         }
+        if selection.includes(ResourceKind::Config) {
+            self.configuration.discover(context, &mut discovery)?;
+        }
         discovery
             .resources
             .retain(|resource| !self.tracked_by_git(context, resource.kind, &resource.path));
@@ -164,13 +172,31 @@ impl Workspace {
     pub fn destination(&self, context: &SyncContext, resource: &RemoteResource) -> Result<PathBuf> {
         match resource.kind {
             ResourceKind::Instructions => self.instructions.destination(context, resource),
+            ResourceKind::Config => self.configuration.destination(context, resource),
             _ => self.claude.destination(context, resource),
         }
+    }
+
+    /// Whether a sync leaves this device's copy alone: it is behind a symbolic
+    /// link, which is the user's own way to share it, or it cannot be read.
+    pub fn is_out_of_reach(&self, context: &SyncContext, resource: &RemoteResource) -> bool {
+        let Ok(destination) = self.destination(context, resource) else {
+            return false;
+        };
+        let home = self.claude.home();
+        let root = match destination.starts_with(home) {
+            true => home,
+            false => &context.project_root,
+        };
+        reject_symlink_ancestors(root, &destination).is_err()
+            || resource.kind == ResourceKind::Config
+                && self.configuration.is_unreadable(&resource.path)
     }
 
     pub fn write(&self, context: &SyncContext, resource: &RemoteResource) -> Result<WriteOutcome> {
         match resource.kind {
             ResourceKind::Instructions => self.instructions.write(context, resource),
+            ResourceKind::Config => self.configuration.write(context, resource),
             _ => self.claude.write(context, resource),
         }
     }

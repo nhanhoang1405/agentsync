@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{WriteOutcome, is_managed_skill_path},
+    agent::{MissingPlugin, WriteOutcome, is_managed_skill_path},
     config::{Config, config_path, open_lock},
     db::{CodexData, Database, FileId, FileVersion},
     documents::{self, Run},
@@ -60,8 +60,7 @@ pub struct SkillFileView {
 
 /// The instruction, memory or configuration files of one scope: this device's
 /// global files or one project's files.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct DocumentSetView {
     pub kind: ResourceKind,
     pub id: String,
@@ -75,6 +74,8 @@ pub struct DocumentSetView {
     pub visibility: Visibility,
     pub sync_version: i64,
     pub files: Vec<SkillFileView>,
+    /// Plugins the local settings enable that are not installed on this device.
+    pub missing_plugins: Vec<MissingPlugin>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -160,6 +161,7 @@ impl SessionPlan {
         config: &'a Config,
         checkouts: &[Checkout],
         database: &mut Database,
+        expires: bool,
     ) -> Result<(Self, Run<'a>)> {
         let now = SystemTime::now();
         let mut manifest = Manifest::load(&config.database_url)?;
@@ -177,7 +179,11 @@ impl SessionPlan {
         )?;
         files.retain(|file| !excluded.session(&file.path));
         local.retain(|session| !excluded.session_id(&session.id));
-        let expired = sessions::expired(&files, &local, now);
+        let expired = if expires {
+            sessions::expired(&files, &local, now)
+        } else {
+            BTreeSet::new()
+        };
         if !expired.is_empty() {
             database.remove_sessions(&config.email, &expired, now)?;
         }
@@ -502,11 +508,15 @@ pub fn list_remote_skills(config: &Config) -> Result<Vec<RemoteSkillView>> {
 pub fn list_documents(kind: ResourceKind) -> Result<Vec<DocumentSetView>> {
     let workspace = Workspace::new()?;
     let mut contexts = vec![workspace.global()];
-    let checkouts = workspace.checkouts()?;
-    if kind == ResourceKind::Memory {
-        contexts.extend(workspace.memory_contexts(&checkouts));
-    } else {
-        contexts.extend(checkouts.into_iter().map(|checkout| checkout.context));
+    match kind {
+        ResourceKind::Config => {}
+        ResourceKind::Memory => {
+            contexts.extend(workspace.memory_contexts(&workspace.checkouts()?));
+        }
+        _ => {
+            let checkouts = workspace.checkouts()?;
+            contexts.extend(checkouts.into_iter().map(|checkout| checkout.context));
+        }
     }
     let mut sets = Vec::new();
     for context in contexts {
@@ -537,6 +547,10 @@ pub fn list_documents(kind: ResourceKind) -> Result<Vec<DocumentSetView>> {
             visibility: Visibility::Private,
             sync_version: 0,
             files: sorted_documents(files),
+            missing_plugins: match kind {
+                ResourceKind::Config => workspace.configuration.missing_plugins(),
+                _ => Vec::new(),
+            },
         });
     }
     Ok(sets)
@@ -586,6 +600,7 @@ pub fn list_remote_documents(config: &Config, kind: ResourceKind) -> Result<Vec<
             visibility: resource.visibility,
             sync_version: resource.sync_version,
             files: Vec::new(),
+            missing_plugins: Vec::new(),
         });
         set.sync_version = set.sync_version.max(resource.sync_version);
         set.files.push(SkillFileView {
@@ -808,7 +823,10 @@ fn with_run<T>(
     let checkouts = workspace.checkouts()?;
     let (config, mut database) = connected_database(config)?;
     let (value, plan, manifest) = database.transaction(|database| {
-        let (plan, mut run) = SessionPlan::prepare(&workspace, &config, &checkouts, database)?;
+        // Pushing a skill or a note is no reason to clean up sessions.
+        let expires = kind == ResourceKind::Histories;
+        let (plan, mut run) =
+            SessionPlan::prepare(&workspace, &config, &checkouts, database, expires)?;
         run.refuse_excluded(&context)?;
         let value = task(&mut run, &plan, database, &context)?;
         Ok((value, plan, run.manifest))
@@ -937,7 +955,17 @@ fn recorded(
     config: &Config,
     first: impl FnOnce(&mut Database, &str) -> Result<()>,
 ) -> Result<SyncResult> {
-    let result = sync_everything(config, first);
+    let result = sync_everything(config, first).and_then(|(mut total, found_projects)| {
+        if found_projects {
+            // On a new device the sessions that just arrived name the projects.
+            // Sync their other files now instead of hours later.
+            let (rest, _) = sync_everything(config, |_, _| Ok(()))?;
+            let unchanged = rest.unchanged;
+            total.add(rest);
+            total.unchanged = unchanged;
+        }
+        Ok(total)
+    });
     let cancelled = crate::operation::check().is_err();
     if !cancelled {
         // The outcome matters more than the note about it.
@@ -947,17 +975,20 @@ fn recorded(
 }
 
 /// `first` changes the archive in the transaction of the sync that follows it.
+/// Also returns whether this sync brought in projects that it did not know.
 fn sync_everything(
     config: &Config,
     first: impl FnOnce(&mut Database, &str) -> Result<()>,
-) -> Result<SyncResult> {
+) -> Result<(SyncResult, bool)> {
     let _lock = sync_lock()?;
     let workspace = Workspace::new()?;
+    let known = workspace.roots()?;
     let checkouts = workspace.checkouts()?;
     let (config, mut database) = connected_database(config)?;
     let (plan, mut total, manifest) = database.transaction(|database| {
         first(database, &config.email)?;
-        let (plan, mut run) = SessionPlan::prepare(&workspace, &config, &checkouts, database)?;
+        let (plan, mut run) =
+            SessionPlan::prepare(&workspace, &config, &checkouts, database, true)?;
         let mut total = SyncResult::default();
         let synced = |context: &SyncContext| !run.excluded.project(&context.project_key);
         let memories = workspace.memory_contexts(&checkouts);
@@ -982,6 +1013,7 @@ fn sync_everything(
                 [
                     ResourceKind::Skills,
                     ResourceKind::Instructions,
+                    ResourceKind::Config,
                     ResourceKind::Histories,
                 ]
                 .map(|kind| (workspace.global(), kind)),
@@ -1005,7 +1037,8 @@ fn sync_everything(
     })?;
     manifest.save()?;
     plan.apply(&workspace, &mut total)?;
-    Ok(total)
+    let found_projects = total.written > 0 && !workspace.roots()?.is_subset(&known);
+    Ok((total, found_projects))
 }
 
 /// Sync skills or sessions: the newest copy of each file wins.

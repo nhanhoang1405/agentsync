@@ -162,6 +162,11 @@ impl Run<'_> {
         for path in local.keys().chain(remote.keys()).collect::<BTreeSet<_>>() {
             operation::check()?;
             let (mine, theirs) = (local.get(path), remote.get(path));
+            if mine.is_none()
+                && theirs.is_some_and(|row| self.workspace.is_out_of_reach(context, row))
+            {
+                continue;
+            }
             let digest = mine.map(LocalResource::sha256);
             let deleted_at = self.removal(context, kind, &deletion_name(path));
             let removed_at = self.removal(context, kind, &removal_name(path));

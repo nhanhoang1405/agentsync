@@ -129,6 +129,37 @@ impl Database {
         .collect()
     }
 
+    /// Delete the older copies of the selected paths, because the files
+    /// themselves are removed for good.
+    pub(super) fn delete_versions(
+        &mut self,
+        author: &str,
+        kind: ResourceKind,
+        scope: Scope,
+        project_key: &str,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let saved = self.query(
+            "SELECT version_key,path FROM agentsync_file_versions WHERE author_email=? AND kind=? AND scope=? AND project_key=?",
+            &[
+                author.into(),
+                kind.as_str().into(),
+                scope.as_str().into(),
+                project_key.into(),
+            ],
+        )?;
+        for mut row in saved {
+            let id = next(&mut row);
+            if selected(&next(&mut row).text()?) {
+                self.execute(
+                    "DELETE FROM agentsync_file_versions WHERE version_key=?",
+                    &[id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn version_content(&mut self, author: &str, id: &str) -> Result<Vec<u8>> {
         self.query(
             "SELECT content FROM agentsync_file_versions WHERE author_email=? AND version_key=?",

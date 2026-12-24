@@ -119,6 +119,11 @@ pub(crate) fn write_file(
     Ok(outcome)
 }
 
+pub(crate) fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+}
+
 pub(crate) fn slash_path(path: &Path) -> Result<String> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -226,6 +231,14 @@ fn atomic_write(path: &Path, content: &[u8], modified_at: Option<SystemTime>) ->
     temporary
         .write_all(content)
         .with_context(|| format!("could not write a temporary file in {}", parent.display()))?;
+    // A replaced file keeps its permissions; the temporary one is private.
+    #[cfg(unix)]
+    if let Ok(metadata) = fs::metadata(path) {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .with_context(|| format!("could not keep the permissions of {}", path.display()))?;
+    }
     if let Some(modified_at) = modified_at {
         temporary
             .as_file()

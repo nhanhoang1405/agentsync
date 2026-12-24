@@ -29,7 +29,7 @@ def main():
                 assert "Fixture skill" not in s.screen.text
                 s.click_text("SKILL.md", within=(0, 1, width * 2 // 5, height // 2))
                 s.wait_for("Fixture skill")
-                for label in ["F5 Sync", "F6 Push", "F7 Pull", "F1 Help", "Alt+1 Skills", "Alt+2 Instructions", "Alt+3 Memory", "Alt+4 History"]:
+                for label in ["F5 Sync", "F6 Push", "F7 Pull", "F1 Help", "Alt+1 Skills", "Alt+2 Instructions", "Alt+3 Memory", "Alt+4 Config", "Alt+5 History"]:
                     assert label in s.screen.text, s.screen.text
                 s.click_text("Fixture skill")  # Focus the reader without changing skills.
                 s.send(b"\x01\x03")  # Select all and copy full document.
@@ -64,7 +64,7 @@ def main():
                 s.send(b"\x01\x7f\r")  # Clear filter.
                 s.wait_absent("Filter the browser")
                 s.wait_for("sample [global]")
-                s.send(b"\x1b4")
+                s.send(b"\x1b5")
                 s.wait_for("sample-project")
                 s.wait_for("1 session [private] sample-project")
                 assert "Fixture conversation" not in s.screen.text

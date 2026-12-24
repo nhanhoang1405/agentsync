@@ -98,14 +98,16 @@ pub struct Removal {
     pub removed_at: SystemTime,
 }
 
-/// The pull statement shared by the backends with `?` placeholders.
+/// The pull statement shared by the backends with `?` placeholders. SQLite reads
+/// through the content to reach the columns stored after it, so the path is
+/// compared before the visibility.
 fn pull_query(rows: Rows<'_>) -> String {
     let content = match rows {
         Rows::Index => "NULL",
         Rows::Full | Rows::File(_) => "content",
     };
     format!(
-        "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version,length(content) FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (visibility='public' OR author_email=?) AND (? IS NULL OR path=?) ORDER BY kind,path"
+        "SELECT kind,path,{content},content_sha256,visibility,author_email,source_modified_at,sync_version,length(content) FROM agentsync_resources WHERE agent=? AND scope=? AND project_key=? AND (? IS NULL OR kind=?) AND author_email=? AND (? IS NULL OR path=?) AND (visibility='public' OR author_email=?) ORDER BY kind,path"
     )
 }
 
@@ -371,8 +373,8 @@ impl Database {
     pub fn documents(&mut self, viewer: &str, kind: ResourceKind) -> Result<Vec<StoredResource>> {
         dispatch!(self, resources, viewer, kind)
     }
-    /// Delete the files of one kind in one of `author`'s scopes and record each
-    /// removal. Returns the number of files deleted.
+    /// Delete the files of one kind in one of `author`'s scopes with their older
+    /// copies and record each removal. Returns the number of files deleted.
     pub fn remove_documents(
         &mut self,
         author: &str,
@@ -386,6 +388,7 @@ impl Database {
             .filter(|(row_scope, key, _)| *row_scope == scope && key == project_key)
             .collect();
         let deleted = dispatch!(self, delete_resources, author, kind, &rows)?;
+        self.delete_versions(author, kind, scope, project_key, |_| true)?;
         for (_, key, path) in &rows {
             self.record_removal(author, kind, key, &removal_name(path), removed_at)?;
         }
@@ -450,7 +453,7 @@ impl Database {
         Ok(deleted)
     }
     /// Delete one of `author`'s projects with all of its sessions, including
-    /// their copies in the global and record each session's removal.
+    /// their copies in the global archive and older copies, and record each session's removal.
     /// Returns the number of sessions removed.
     pub fn remove_project_sessions(
         &mut self,
@@ -479,6 +482,7 @@ impl Database {
             ResourceKind::Histories,
             &rows
         )?;
+        self.delete_session_versions(author, &sessions)?;
         dispatch!(self, forget_project, author, project_key)?;
         let names: Vec<_> = sessions
             .iter()
@@ -522,6 +526,7 @@ impl Database {
             .filter(|(_, _, path)| session_id(path).is_some_and(|id| sessions.contains(id)))
             .collect();
         let deleted = dispatch!(self, delete_resources, author, kind, &rows)?;
+        self.delete_session_versions(author, sessions)?;
         let names: Vec<_> = sessions
             .iter()
             .map(|id| (String::new(), id.clone()))
@@ -535,6 +540,12 @@ impl Database {
             micros(removed_at)?
         )?;
         Ok(deleted)
+    }
+    fn delete_session_versions(&mut self, author: &str, sessions: &BTreeSet<String>) -> Result<()> {
+        let kind = ResourceKind::Histories;
+        self.delete_versions(author, kind, Scope::Global, "", |path| {
+            session_id(path).is_some_and(|id| sessions.contains(id))
+        })
     }
     #[cfg(test)]
     fn resource_paths_for_test(&mut self, author: &str) -> Result<Vec<ResourceLocation>> {
@@ -911,6 +922,32 @@ mod transaction_tests {
         let b = saved.iter().find(|version| version.file != a).unwrap();
         assert_eq!((b.size, b.preview.chars().count()), (10_000, 2000));
         assert!(db.version_content("other@example.com", &b.id).is_err());
+
+        // Removing the files for good removes their older copies, and no others.
+        let session = "0b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a21";
+        for id in [session, "1b8f6c1e-2f4d-4c8a-9e1b-6a7d5c4b3a22"] {
+            let transcript = FileId {
+                kind: ResourceKind::Histories,
+                scope: Scope::Global,
+                project_key: String::new(),
+                path: format!("claude/projects/-app/{id}.jsonl"),
+            };
+            db.save_version(author, &transcript, b"{}")?;
+        }
+        let now = SystemTime::now();
+        db.remove_sessions(author, &BTreeSet::from([session.to_owned()]), now)?;
+        let kept = db.versions(author, ResourceKind::Histories, Scope::Global, "")?;
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].file.path.contains(session));
+        let kind = ResourceKind::Memory;
+        assert_eq!(
+            db.remove_documents(author, kind, Scope::Project, "legacy", now)?,
+            1
+        );
+        assert!(
+            db.versions(author, kind, Scope::Project, "legacy")?
+                .is_empty()
+        );
 
         db.set_project_excluded(author, "legacy", "Legacy", true)?;
         db.set_project_excluded(author, "legacy", "Legacy", true)?;

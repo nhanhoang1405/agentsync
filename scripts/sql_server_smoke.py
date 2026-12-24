@@ -48,7 +48,7 @@ def main():
             assert (skill / "helper.txt").read_text() == "helper payload\n"
             saved_env = {**env, "AGENTSYNC_DATABASE_URL": "", "XDG_CONFIG_HOME": str(s.config_dir)}
             assert "Uploaded: 0" in subprocess.check_output([BINARY, "sync-all"], env=saved_env, cwd=project, text=True)
-            s.send(b"\x1b4")
+            s.send(b"\x1b5")
             s.wait_for("Remote projects")
             s.wait_absent("Remote projects · refreshing", timeout=20)
             s.click_text("1 session [private] sample-project", within=(60, 1, 60, 33))
