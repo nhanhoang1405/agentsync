@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn clones_beside_a_known_project_are_found() {
         let temporary = tempfile::tempdir().unwrap();
-        let base = fs::canonicalize(temporary.path()).unwrap();
+        let base = crate::project::canonicalize(temporary.path()).unwrap();
         for name in ["known/.git", "clone/.git", "plain"] {
             fs::create_dir_all(base.join(name)).unwrap();
         }
